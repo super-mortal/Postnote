@@ -1,0 +1,20 @@
+[package]
+name = "postnote-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+postnote-core.workspace = true
+postnote-editor.workspace = true
+postnote-platform.workspace = true
+postnote-render.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+] }

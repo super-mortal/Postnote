@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/app",
+    "crates/platform",
+    "crates/render",
+    "crates/ui",
+    "crates/editor",
+    "crates/core",
+    "crates/sources",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+authors = ["super-mortal"]
+
+[workspace.dependencies]
+postnote-core = { path = "crates/core" }
+postnote-platform = { path = "crates/platform" }
+postnote-render = { path = "crates/render" }
+postnote-ui = { path = "crates/ui" }
+postnote-editor = { path = "crates/editor" }
+postnote-sources = { path = "crates/sources" }
+
+pulldown-cmark = { version = "0.13.6", default-features = false }
+schannel = "0.1.31"
+windows = { version = "0.62.2", default-features = false }
+windows-core = "0.62.2"
+windows-numerics = "0.3.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
