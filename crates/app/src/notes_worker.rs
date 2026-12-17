@@ -26,6 +26,14 @@ pub enum IoCommand {
     SaveNote {
         id: Option<String>,
         body: String,
+        category: String,
+    },
+    RenameCategory {
+        from: String,
+        to: String,
+    },
+    DeleteCategory {
+        name: String,
     },
     ToggleTask {
         note_id: String,
@@ -214,14 +222,21 @@ fn run_worker_loop(
                     message: format!("读取 notes.md 失败：{err}"),
                 }),
             },
-            IoCommand::SaveNote { id, body } => {
-                match store.upsert_note(&mut cached_notes, id.as_deref(), &body, now) {
+            IoCommand::SaveNote { id, body, category } => {
+                match store.upsert_note_in_category(
+                    &mut cached_notes,
+                    id.as_deref(),
+                    &body,
+                    &category,
+                    now,
+                ) {
                     Ok(saved_id) => {
                         let conflicts = store.detect_conflicts().unwrap_or_default();
                         let backup_count = store.list_daily_backups().map(|v| v.len()).unwrap_or(0);
                         let log = format!(
-                            "IO_SAVED id={:?} notes={} backups={}",
+                            "IO_SAVED id={:?} category={:?} notes={} backups={}",
                             saved_id,
+                            category,
                             cached_notes.len(),
                             backup_count
                         );
@@ -236,6 +251,48 @@ fn run_worker_loop(
                     }
                     Err(err) => emit(IoEvent::Error {
                         message: format!("保存便签失败：{err}"),
+                    }),
+                }
+            }
+            IoCommand::RenameCategory { from, to } => {
+                match store.rename_category(&mut cached_notes, &from, &to, now) {
+                    Ok(moved) => {
+                        let conflicts = store.detect_conflicts().unwrap_or_default();
+                        let backup_count = store.list_daily_backups().map(|v| v.len()).unwrap_or(0);
+                        let log =
+                            format!("IO_CATEGORY_RENAMED from={from:?} to={to:?} moved={moved}");
+                        emit(IoEvent::NotesSnapshot {
+                            notes: cached_notes.clone(),
+                            conflicts,
+                            notes_dir: store.dir().to_path_buf(),
+                            backup_count,
+                            select_note_id: None,
+                            log_event: Some(log),
+                        });
+                    }
+                    Err(err) => emit(IoEvent::Error {
+                        message: format!("重命名分类失败：{err}"),
+                    }),
+                }
+            }
+            IoCommand::DeleteCategory { name } => {
+                match store.delete_category(&mut cached_notes, &name, now) {
+                    Ok(moved) => {
+                        let conflicts = store.detect_conflicts().unwrap_or_default();
+                        let backup_count = store.list_daily_backups().map(|v| v.len()).unwrap_or(0);
+                        let log =
+                            format!("IO_CATEGORY_DELETED name={name:?} moved_to_default={moved}");
+                        emit(IoEvent::NotesSnapshot {
+                            notes: cached_notes.clone(),
+                            conflicts,
+                            notes_dir: store.dir().to_path_buf(),
+                            backup_count,
+                            select_note_id: None,
+                            log_event: Some(log),
+                        });
+                    }
+                    Err(err) => emit(IoEvent::Error {
+                        message: format!("删除分类失败：{err}"),
                     }),
                 }
             }
@@ -462,6 +519,7 @@ mod tests {
         worker.send(IoCommand::SaveNote {
             id: None,
             body: "# 后台线程测试\n- [ ] 检查落盘".to_string(),
+            category: "默认".to_string(),
         });
         let (notes, _, backups) = wait_for_snapshot(&worker);
         assert_eq!(notes.len(), 1);

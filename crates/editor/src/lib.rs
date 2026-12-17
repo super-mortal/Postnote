@@ -45,6 +45,9 @@ pub struct EditorConfig {
     pub single_line: bool,
     pub password_mask: Option<char>,
     pub enable_ime_composition: bool,
+    /// When true, skip drawing the editor's own rounded background and border
+    /// (used for the borderless quick-capture strip inside the unified notes box).
+    pub frameless: bool,
     pub placeholder: String,
 }
 
@@ -64,6 +67,7 @@ impl EditorConfig {
             single_line: false,
             password_mask: None,
             enable_ime_composition: true,
+            frameless: false,
             placeholder: "写点什么…支持中文输入法、选区、撤销与剪贴板".to_string(),
         }
     }
@@ -77,6 +81,7 @@ impl EditorConfig {
             single_line: true,
             password_mask: None,
             enable_ime_composition: true,
+            frameless: false,
             placeholder: placeholder.into(),
         }
     }
@@ -174,6 +179,30 @@ impl SelfDrawnEditor {
         self.config.corner_radius_dip = radius;
     }
 
+    /// Toggle borderless/background-less rendering for embedded editors.
+    pub fn set_frameless(&mut self, frameless: bool) {
+        self.config.frameless = frameless;
+    }
+
+    /// Set internal text padding (DIP) so an inline editor can align pixel-exactly
+    /// with surrounding static text lines.
+    pub fn set_padding(&mut self, pad_x: f32, pad_y: f32) {
+        self.config.pad_x_dip = pad_x;
+        self.config.pad_y_dip = pad_y;
+    }
+
+    /// Preferred editor height (DIP) for the current text at `width_dip`, matching the
+    /// text layout height used for static plain-text lines in the continuous stream.
+    pub fn preferred_height_dip(&mut self, dwrite: Option<&IDWriteFactory>, width_dip: f32) -> f32 {
+        let line_h = self.layout.default_line_height_dip();
+        let Some(dw) = dwrite else {
+            return line_h;
+        };
+        self.layout
+            .content_height_dip(dw, &self.buffer, width_dip.max(24.0))
+            .max(line_h)
+    }
+
     pub fn set_password_mask(&mut self, mask: Option<char>) {
         self.config.password_mask = mask;
         self.config.enable_ime_composition = mask.is_none();
@@ -203,6 +232,12 @@ impl SelfDrawnEditor {
 
     pub fn buffer(&self) -> &TextBuffer {
         &self.buffer
+    }
+
+    /// Mutable access to the text buffer (used by unit tests and host helpers that
+    /// need to inspect or prime inline IME composition state).
+    pub fn buffer_mut(&mut self) -> &mut TextBuffer {
+        &mut self.buffer
     }
 
     pub fn text(&self) -> &str {
@@ -832,6 +867,7 @@ impl SelfDrawnEditor {
             self.config.pad_x_dip,
             self.config.pad_y_dip,
             self.config.corner_radius_dip,
+            self.config.frameless,
             self.scroll_x_dip,
             self.scroll_y_dip,
             self.focused && !self.disabled,

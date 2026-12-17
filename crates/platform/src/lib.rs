@@ -38,3 +38,59 @@ pub use window::{
 };
 pub use windows::Win32::Foundation::HWND;
 pub type PlatformResult<T> = windows_core::Result<T>;
+
+/// Attach a release GUI-subsystem process to its parent terminal's console
+/// (when one exists) and rebind standard output/error to `CONOUT$` so CLI
+/// diagnostic modes such as `--bench-seconds` / `--ui-log` / `--ime-log` keep
+/// printing. Launching via double-click has no parent console, so this is a
+/// silent no-op and never creates a black console window.
+pub fn attach_parent_console() -> bool {
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
+    use windows_core::w;
+
+    fn valid_handle(h: Option<windows::Win32::Foundation::HANDLE>) -> bool {
+        match h {
+            Some(handle) => {
+                let raw = handle.0 as isize;
+                raw != 0 && raw != -1
+            }
+            None => false,
+        }
+    }
+
+    unsafe {
+        let pre_out = GetStdHandle(STD_OUTPUT_HANDLE).ok();
+        let pre_err = GetStdHandle(STD_ERROR_HANDLE).ok();
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
+            return false;
+        }
+        let mut conout = None;
+        if (!valid_handle(pre_out) || !valid_handle(pre_err))
+            && let Ok(handle) = CreateFileW(
+                w!("CONOUT$"),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        {
+            conout = Some(handle);
+        }
+        if let Some(handle) = pre_out.filter(|h| valid_handle(Some(*h))).or(conout) {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        }
+        if let Some(handle) = pre_err.filter(|h| valid_handle(Some(*h))).or(conout) {
+            let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+        true
+    }
+}

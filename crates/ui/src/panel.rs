@@ -4,16 +4,16 @@
 //!   task checkbox toggling, sync conflict warning banner, deletion archive, and
 //!   M1 `SelfDrawnEditor` with edit lock & empty-draft auto-discard
 //! - Mail / OTP alert list (`ListView` + `ScrollView` + Primary/Secondary/Ghost buttons)
-//! - Settings view (theme switcher, `theme.toml` reload, global hotkey toggles/combos,
+//! - Settings view (theme switcher, `theme.toml` import, global hotkey toggles/combos,
 //!   custom notes directory, `Switch` toggles, single-line & password `TextInput`)
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use postnote_core::{
-    AppConfig, ConflictFile, HotkeyBinding, HotkeySettings, MailAccountConfig, MailAccountStatus,
-    MailMessage, MailOpenPreference, Note, ReleaseInfo, format_relative_time, infer_imap_provider,
-    sanitize_account_id, toggle_task_checkbox, unix_now,
+    AppConfig, ConflictFile, DEFAULT_CATEGORY, HotkeyBinding, HotkeySettings, MailAccountConfig,
+    MailAccountStatus, MailMessage, MailOpenPreference, Note, ReleaseInfo, format_relative_time,
+    infer_imap_provider, normalize_category, sanitize_account_id, toggle_task_checkbox, unix_now,
 };
 use postnote_editor::{EditorConfig, KeyModifiers, SelfDrawnEditor, clipboard_set_text};
 use postnote_platform::CursorKind;
@@ -22,8 +22,9 @@ use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
 use crate::draw::{
-    IconKind, TextAlign, draw_icon, draw_line, draw_text, fill_circle, fill_rounded_rect,
-    measure_wrapped_text_height, stroke_rounded_rect,
+    IconKind, TextAlign, draw_icon, draw_line, draw_stream_line, draw_text, fill_circle,
+    fill_rounded_rect, fill_vertical_gradient_rect, measure_stream_line_height,
+    measure_wrapped_text_height, stroke_rounded_rect, stroke_top_highlight,
 };
 use crate::geometry::{PointDip, RectDip};
 use crate::theme::{Theme, ThemeMode};
@@ -31,6 +32,9 @@ use crate::widgets::{
     Button, ButtonVariant, ListEvent, ListItem, ListView, MarkdownEvent, MarkdownView, PanelTab,
     ScrollView, Switch, TabAction, TabBar, TextInput,
 };
+
+/// Vertical gap (DIP) between saved plain-text notes in the continuous stream.
+const STREAM_NOTE_GAP: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotesSubView {
@@ -49,7 +53,8 @@ pub enum MailSubView {
 pub enum ActiveTextTarget {
     None,
     NoteEditor,
-    ThemeFileInput,
+    QuickCapture,
+    CategoryInput,
     NotesDirInput,
     HotkeyNewInput,
     HotkeyToggleInput,
@@ -60,14 +65,17 @@ pub enum ActiveTextTarget {
     WebmailUrlInput,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CategoryEditMode {
+    Adding,
+    Renaming(usize),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PanelCommand {
     SwitchThemeMode(ThemeMode),
-    ReloadThemeFile,
     BrowseThemeFile,
-    ImportThemeFile(Option<PathBuf>),
     SetAutoStart(bool),
-    SetSplitBubble(bool),
     SetEditLock(bool),
     SetUpdateAutoCheck(bool),
     CheckForUpdates,
@@ -77,6 +85,14 @@ pub enum PanelCommand {
     SaveNote {
         id: Option<String>,
         body: String,
+        category: String,
+    },
+    RenameNoteCategory {
+        from: String,
+        to: String,
+    },
+    DeleteNoteCategory {
+        name: String,
     },
     ToggleNoteTask {
         note_id: String,
@@ -88,6 +104,10 @@ pub enum PanelCommand {
     OpenExternalUrl(String),
     UpdateHotkeys(HotkeySettings),
     UpdateNotesDir(Option<PathBuf>),
+    SetMailOpenPreference {
+        account_id: String,
+        use_client: bool,
+    },
     MarkMailRead {
         account_id: String,
         uid: u32,
@@ -138,13 +158,29 @@ pub struct IslandPanel {
     editing_note_id: Option<String>,
     editing_original_body: String,
     conflict_banner_rect: RectDip,
-    pub notes_list: ListView,
+    notes_box_rect: RectDip,
+    quick_capture_rect: RectDip,
+    pub quick_capture_editor: SelfDrawnEditor,
+    pub stream_scroll: ScrollView,
+    stream_indices: Vec<usize>,
+    stream_tops: Vec<f32>,
+    stream_heights: Vec<f32>,
+    stream_editor_top: f32,
+    stream_editor_height: f32,
+    stream_content_width: f32,
+    stream_font_size: f32,
+    stream_layout_dirty: bool,
+    stream_scroll_to_end: bool,
+    pressed_stream_line: Option<usize>,
+    pub category_input: TextInput,
+    category_edit_mode: Option<CategoryEditMode>,
+    category_input_rect: RectDip,
+    category_menu_open: Option<usize>,
+    category_menu_rect: RectDip,
+    category_menu_rename_rect: RectDip,
+    category_menu_delete_rect: RectDip,
     pub markdown_view: MarkdownView,
     pub note_editor: SelfDrawnEditor,
-    note_open_btn: Button,
-    note_edit_btn: Button,
-    note_new_btn: Button,
-    note_delete_btn: Button,
     reader_list_btn: Button,
     reader_edit_btn: Button,
     reader_delete_btn: Button,
@@ -180,11 +216,7 @@ pub struct IslandPanel {
     theme_dark_btn: Button,
     theme_light_btn: Button,
     theme_toml_btn: Button,
-    pub theme_file_input: TextInput,
-    theme_browse_btn: Button,
     pub switch_autostart: Switch,
-    pub switch_dark_mode: Switch,
-    pub switch_split_bubble: Switch,
     pub switch_edit_lock: Switch,
     pub switch_hotkey_new: Switch,
     pub switch_hotkey_toggle: Switch,
@@ -193,21 +225,34 @@ pub struct IslandPanel {
     notes_dir_browse_btn: Button,
     pub hotkey_new_input: TextInput,
     pub hotkey_toggle_input: TextInput,
+    // Settings autosave baselines (commit text fields on blur / Enter)
+    last_notes_dir_applied: String,
+    last_hotkey_new_applied: String,
+    last_hotkey_toggle_applied: String,
     // Mail account manager inside Settings
     editing_account_id: Option<String>,
     mail_account_rows: Vec<(String, RectDip)>,
     hovered_mail_account_id: Option<String>,
+    pub mail_form_open: bool,
+    pub mail_form_step: u8,
+    pub mail_email_error: Option<String>,
+    pub mail_password_error: Option<String>,
+    pub mail_form_feedback: Option<(bool, String)>,
+    pub mail_form_rect: RectDip,
     pub email_input: TextInput,
     pub imap_host_input: TextInput,
     pub imap_port_input: TextInput,
     pub password_input: TextInput,
     pub webmail_url_input: TextInput,
     pub switch_mail_open_client: Switch,
+    mail_acc_add_btn: Button,
+    mail_acc_test_btn: Button,
+    mail_acc_next_btn: Button,
+    mail_acc_back_btn: Button,
     mail_acc_save_btn: Button,
-    mail_acc_new_btn: Button,
+    mail_acc_cancel_btn: Button,
     mail_acc_delete_btn: Button,
     mail_section_scroll_y: f32,
-    settings_apply_btn: Button,
     settings_check_update_btn: Button,
     settings_reset_btn: Button,
 
@@ -220,13 +265,15 @@ pub struct IslandPanel {
     update_dismiss_btn: Button,
 
     active_text: ActiveTextTarget,
+    pending_update: PanelUpdate,
     status_toast: Option<String>,
     theme_summary: String,
+    current_theme_file: Option<String>,
     dragging_content: bool,
 }
 
 impl IslandPanel {
-    pub fn new(theme: &Theme, split_bubble_enabled: bool) -> Self {
+    pub fn new(theme: &Theme) -> Self {
         let mut tab_bar = TabBar::new();
         tab_bar.unread_mail_count = 0;
 
@@ -236,13 +283,18 @@ impl IslandPanel {
         );
         note_editor.set_palette(theme.to_editor_palette());
 
-        let mut theme_file_input = TextInput::new(
-            "外部 theme.toml 路径（留空使用内置主题）",
-            "例如 C:\\Themes\\theme.toml",
-            theme.metrics.body_font_size,
-            false,
+        let mut quick_capture_editor = SelfDrawnEditor::new(
+            EditorConfig::multiline(theme.metrics.body_font_size),
+            RectDip::default().to_editor_rect(),
         );
-        theme_file_input.apply_theme(theme);
+        quick_capture_editor.set_placeholder("记一笔… 回车保存，Shift+Enter 换行");
+        quick_capture_editor.set_frameless(true);
+        quick_capture_editor.set_padding(0.0, 0.0);
+        quick_capture_editor.set_palette(theme.to_editor_palette());
+
+        let mut category_input =
+            TextInput::new("", "分类名称", theme.metrics.body_font_size, false);
+        category_input.apply_theme(theme);
 
         let mut notes_dir_input = TextInput::new(
             "便签存储目录（留空使用默认 文档\\Postnote）",
@@ -311,7 +363,7 @@ impl IslandPanel {
             height_dip: theme.metrics.expanded_height_dip,
             tab_bar,
 
-            notes_view: NotesSubView::Reader,
+            notes_view: NotesSubView::List,
             notes: Vec::new(),
             conflicts: Vec::new(),
             notes_dir_display: "文档\\Postnote".to_string(),
@@ -320,13 +372,29 @@ impl IslandPanel {
             editing_note_id: None,
             editing_original_body: String::new(),
             conflict_banner_rect: RectDip::default(),
-            notes_list: ListView::new(Vec::new()),
+            notes_box_rect: RectDip::default(),
+            quick_capture_rect: RectDip::default(),
+            quick_capture_editor,
+            stream_scroll: ScrollView::new(),
+            stream_indices: Vec::new(),
+            stream_tops: Vec::new(),
+            stream_heights: Vec::new(),
+            stream_editor_top: 0.0,
+            stream_editor_height: 0.0,
+            stream_content_width: 0.0,
+            stream_font_size: theme.metrics.body_font_size,
+            stream_layout_dirty: true,
+            stream_scroll_to_end: true,
+            pressed_stream_line: None,
+            category_input,
+            category_edit_mode: None,
+            category_input_rect: RectDip::default(),
+            category_menu_open: None,
+            category_menu_rect: RectDip::default(),
+            category_menu_rename_rect: RectDip::default(),
+            category_menu_delete_rect: RectDip::default(),
             markdown_view: MarkdownView::new(theme.metrics.body_font_size),
             note_editor,
-            note_open_btn: Button::new("阅读", ButtonVariant::Primary),
-            note_edit_btn: Button::new("编辑", ButtonVariant::Secondary).with_icon(IconKind::Edit),
-            note_new_btn: Button::new("新建", ButtonVariant::Secondary).with_icon(IconKind::Plus),
-            note_delete_btn: Button::new("", ButtonVariant::Ghost).with_icon(IconKind::Trash),
             reader_list_btn: Button::new("列表", ButtonVariant::Secondary)
                 .with_icon(IconKind::List),
             reader_edit_btn: Button::new("编辑", ButtonVariant::Primary).with_icon(IconKind::Edit),
@@ -369,14 +437,8 @@ impl IslandPanel {
             theme_light_btn: Button::new("浅色", ButtonVariant::Secondary).with_icon(IconKind::Sun),
             theme_toml_btn: Button::new("导入 TOML", ButtonVariant::Secondary)
                 .with_icon(IconKind::Sparkle),
-            theme_file_input,
-            theme_browse_btn: Button::new("选择", ButtonVariant::Secondary),
             switch_autostart: Switch::new("开机自动启动", false)
                 .with_description("写入当前用户启动项 HKCU\\...\\Run，登录自动运行"),
-            switch_dark_mode: Switch::new("深色外观", theme.mode == ThemeMode::Dark)
-                .with_description("切换内置深色 / 浅色亚克力主题"),
-            switch_split_bubble: Switch::new("多活动分裂气泡", split_bubble_enabled)
-                .with_description("收起待机时在主药丸旁显示第二活动气泡"),
             switch_edit_lock: Switch::new("编辑时锁定展开", true)
                 .with_description("输入便签或设置表单时移出鼠标不自动收起"),
             switch_hotkey_new: Switch::new("启用全局快捷键：快速新建便签", false)
@@ -389,9 +451,18 @@ impl IslandPanel {
             notes_dir_browse_btn: Button::new("浏览", ButtonVariant::Secondary),
             hotkey_new_input,
             hotkey_toggle_input,
+            last_notes_dir_applied: String::new(),
+            last_hotkey_new_applied: String::new(),
+            last_hotkey_toggle_applied: String::new(),
             editing_account_id: None,
             mail_account_rows: Vec::new(),
             hovered_mail_account_id: None,
+            mail_form_open: false,
+            mail_form_step: 1,
+            mail_email_error: None,
+            mail_password_error: None,
+            mail_form_feedback: None,
+            mail_form_rect: RectDip::default(),
             email_input,
             imap_host_input,
             imap_port_input,
@@ -399,15 +470,20 @@ impl IslandPanel {
             webmail_url_input,
             switch_mail_open_client: Switch::new("使用系统默认邮件客户端打开", false)
                 .with_description("关闭时打开网页版邮箱，开启时使用 mailto: 唤起客户端"),
+            mail_acc_add_btn: Button::new("添加邮箱账号", ButtonVariant::Secondary)
+                .with_icon(IconKind::Plus),
+            mail_acc_test_btn: Button::new("测试连接", ButtonVariant::Secondary)
+                .with_icon(IconKind::Refresh),
+            mail_acc_next_btn: Button::new("下一步", ButtonVariant::Primary)
+                .with_icon(IconKind::Check),
+            mail_acc_back_btn: Button::new("上一步", ButtonVariant::Secondary),
             mail_acc_save_btn: Button::new("保存账号", ButtonVariant::Primary)
                 .with_icon(IconKind::Check),
-            mail_acc_new_btn: Button::new("新建", ButtonVariant::Secondary)
-                .with_icon(IconKind::Plus),
-            mail_acc_delete_btn: Button::new("删除", ButtonVariant::Ghost)
+            mail_acc_cancel_btn: Button::new("取消", ButtonVariant::Ghost),
+            mail_acc_delete_btn: Button::new("删除账号", ButtonVariant::Ghost)
                 .with_icon(IconKind::Trash)
                 .with_disabled(true),
             mail_section_scroll_y: 0.0,
-            settings_apply_btn: Button::new("应用设置", ButtonVariant::Primary),
             settings_check_update_btn: Button::new("检查更新", ButtonVariant::Secondary)
                 .with_icon(IconKind::Refresh),
             settings_reset_btn: Button::new("重置默认", ButtonVariant::Secondary),
@@ -421,11 +497,16 @@ impl IslandPanel {
             update_dismiss_btn: Button::new("忽略", ButtonVariant::Ghost),
 
             active_text: ActiveTextTarget::None,
+            pending_update: PanelUpdate::default(),
             status_toast: None,
             theme_summary: theme.name.clone(),
+            current_theme_file: None,
             dragging_content: false,
         };
 
+        panel.last_notes_dir_applied = panel.notes_dir_input.text().to_string();
+        panel.last_hotkey_new_applied = panel.hotkey_new_input.text().to_string();
+        panel.last_hotkey_toggle_applied = panel.hotkey_toggle_input.text().to_string();
         panel.sync_theme_controls(theme);
         panel.sync_note_buttons();
         panel.sync_mail_buttons();
@@ -441,9 +522,17 @@ impl IslandPanel {
         self.note_editor.set_palette(theme.to_editor_palette());
         self.note_editor
             .set_font_size_dip(theme.metrics.body_font_size);
+        self.quick_capture_editor
+            .set_palette(theme.to_editor_palette());
+        self.quick_capture_editor
+            .set_font_size_dip(theme.metrics.body_font_size);
+        self.quick_capture_editor.set_frameless(true);
+        self.quick_capture_editor.set_padding(0.0, 0.0);
         self.markdown_view
             .set_font_size(theme.metrics.body_font_size);
-        self.theme_file_input.apply_theme(theme);
+        self.stream_font_size = theme.metrics.body_font_size;
+        self.stream_layout_dirty = true;
+        self.category_input.apply_theme(theme);
         self.notes_dir_input.apply_theme(theme);
         self.hotkey_new_input.apply_theme(theme);
         self.hotkey_toggle_input.apply_theme(theme);
@@ -463,14 +552,9 @@ impl IslandPanel {
     pub fn apply_config(&mut self, config: &AppConfig) {
         self.switch_autostart.set_checked(config.auto_start);
         self.switch_edit_lock.set_checked(config.edit_lock);
-        self.switch_split_bubble.set_checked(config.split_bubble);
         self.switch_update_auto
             .set_checked(config.update_check_enabled);
-        if let Some(path) = &config.theme_file {
-            self.theme_file_input.set_text(&path.to_string_lossy());
-        } else {
-            self.theme_file_input.set_text("");
-        }
+        self.set_current_theme_file(config.theme_file.as_ref());
         self.apply_config_fields(config.notes_dir.as_ref(), &config.hotkeys);
     }
 
@@ -479,21 +563,25 @@ impl IslandPanel {
         if let Some(dir) = notes_dir {
             let s = dir.to_string_lossy().to_string();
             self.notes_dir_input.set_text(&s);
-            self.notes_dir_display = s;
+            self.notes_dir_display = s.clone();
+            self.last_notes_dir_applied = s;
         } else {
             self.notes_dir_input.set_text("");
+            self.last_notes_dir_applied.clear();
         }
         self.switch_hotkey_new
             .set_checked(hotkeys.quick_new_note.is_active());
         if !hotkeys.quick_new_note.combo_string().is_empty() {
-            self.hotkey_new_input
-                .set_text(&hotkeys.quick_new_note.combo_string());
+            let s = hotkeys.quick_new_note.combo_string();
+            self.hotkey_new_input.set_text(&s);
+            self.last_hotkey_new_applied = s;
         }
         self.switch_hotkey_toggle
             .set_checked(hotkeys.toggle_island.is_active());
         if !hotkeys.toggle_island.combo_string().is_empty() {
-            self.hotkey_toggle_input
-                .set_text(&hotkeys.toggle_island.combo_string());
+            let s = hotkeys.toggle_island.combo_string();
+            self.hotkey_toggle_input.set_text(&s);
+            self.last_hotkey_toggle_applied = s;
         }
     }
 
@@ -513,22 +601,54 @@ impl IslandPanel {
         }
     }
 
-    pub fn set_theme_file_input_path(&mut self, path: Option<&PathBuf>) {
-        if let Some(p) = path {
-            self.theme_file_input.set_text(&p.to_string_lossy());
-        } else {
-            self.theme_file_input.set_text("");
-        }
+    /// Record the currently active external theme file name for settings status text.
+    pub fn set_current_theme_file(&mut self, path: Option<&PathBuf>) {
+        self.current_theme_file = path.map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.to_string_lossy().to_string())
+        });
     }
 
     pub fn set_notes_dir_input_path(&mut self, path: Option<&PathBuf>) {
         if let Some(p) = path {
             let s = p.to_string_lossy().to_string();
             self.notes_dir_input.set_text(&s);
-            self.notes_dir_display = s;
+            self.notes_dir_display = s.clone();
+            self.last_notes_dir_applied = s;
         } else {
             self.notes_dir_input.set_text("");
+            self.last_notes_dir_applied.clear();
         }
+    }
+
+    /// Merge categories derived from notes into the browser tabs while keeping the
+    /// current selection and any session-created categories.
+    fn sync_notes_categories(&mut self) {
+        let active_name = self.tab_bar.active_category_name().to_string();
+        let mut categories = self.tab_bar.categories.clone();
+        if categories.is_empty() {
+            categories.push("默认".to_string());
+        }
+        if let Some(pos) = categories.iter().position(|c| c == "默认") {
+            if pos != 0 {
+                let d = categories.remove(pos);
+                categories.insert(0, d);
+            }
+        } else {
+            categories.insert(0, "默认".to_string());
+        }
+        for note in &self.notes {
+            let cat = note.category_label().trim();
+            if !cat.is_empty() && !categories.iter().any(|c| c == cat) {
+                categories.push(cat.to_string());
+            }
+        }
+        let active = categories
+            .iter()
+            .position(|c| c == &active_name)
+            .unwrap_or(0);
+        self.tab_bar.set_categories(categories, active);
     }
 
     /// Replace Notes state with a fresh snapshot from the background I/O thread.
@@ -539,9 +659,10 @@ impl IslandPanel {
         notes_dir: PathBuf,
         backup_count: usize,
         select_note_id: Option<String>,
-        now_unix: i64,
+        _now_unix: i64,
     ) {
         let prev_active = self.active_note_id.clone();
+        let explicit_select = select_note_id.clone();
         self.notes = notes;
         self.conflicts = conflicts;
         self.notes_dir_display = notes_dir.to_string_lossy().to_string();
@@ -558,9 +679,22 @@ impl IslandPanel {
             .or_else(|| self.notes.first().map(|n| n.id.clone()));
 
         let switched_note = next_active != prev_active;
-        self.active_note_id = next_active;
+        self.active_note_id = next_active.clone();
+        self.sync_notes_categories();
+        if explicit_select.is_some()
+            && let Some(id) = next_active.as_deref()
+            && let Some(note) = self.notes.iter().find(|n| n.id == id)
+        {
+            let cat = note.category_label().to_string();
+            if let Some(idx) = self.tab_bar.categories.iter().position(|c| c == &cat)
+                && self.category_edit_mode.is_none()
+            {
+                self.tab_bar.active_category = idx;
+            }
+        }
 
-        self.refresh_notes_list(now_unix);
+        self.refresh_notes_stream();
+        self.stream_scroll_to_end = true;
         self.sync_reader_source(switched_note);
         self.sync_note_buttons();
         self.layout(self.width_dip, self.height_dip);
@@ -590,6 +724,8 @@ impl IslandPanel {
             && !self.mail_accounts.iter().any(|a| a.id == *editing)
         {
             self.reset_mail_account_form();
+            self.mail_form_open = false;
+            self.mail_form_step = 1;
         }
         self.refresh_mail_list();
         self.layout(self.width_dip, self.height_dip);
@@ -691,14 +827,17 @@ impl IslandPanel {
     }
 
     fn sync_theme_controls(&mut self, theme: &Theme) {
-        self.switch_dark_mode
-            .set_checked(theme.mode == ThemeMode::Dark);
         self.theme_dark_btn.active = theme.mode == ThemeMode::Dark;
         self.theme_light_btn.active = theme.mode == ThemeMode::Light;
     }
 
     pub fn set_status_toast(&mut self, message: impl Into<String>) {
         self.status_toast = Some(message.into());
+    }
+
+    /// Drain commands produced by keyboard handlers (Ctrl+S, quick capture Enter, etc.).
+    pub fn take_pending_update(&mut self) -> PanelUpdate {
+        std::mem::take(&mut self.pending_update)
     }
 
     pub fn open_note_editor_with_text(&mut self, text: &str) {
@@ -743,11 +882,8 @@ impl IslandPanel {
             update.commands.push(cmd);
         }
         self.active_text = ActiveTextTarget::None;
-        self.notes_view = if self.notes.is_empty() {
-            NotesSubView::List
-        } else {
-            NotesSubView::Reader
-        };
+        self.notes_view = NotesSubView::List;
+        self.stream_scroll_to_end = true;
         self.sync_reader_source(false);
         self.sync_note_buttons();
         update.redraw = true;
@@ -760,6 +896,9 @@ impl IslandPanel {
         self.tab_bar.settings_btn.active = false;
         if tab != PanelTab::Notes {
             self.active_text = ActiveTextTarget::None;
+        } else if self.notes_view == NotesSubView::List {
+            // Quick capture is the primary notes entry; keep keyboard focus ready.
+            self.active_text = ActiveTextTarget::QuickCapture;
         }
     }
 
@@ -770,6 +909,23 @@ impl IslandPanel {
             self.active_text = ActiveTextTarget::None;
         }
         self.layout(self.width_dip, self.height_dip);
+    }
+
+    /// Handle Escape inside the panel before the shell collapses it.
+    /// Returns true when consumed (cancel inline category naming / close menu).
+    pub fn on_escape_key(&mut self) -> bool {
+        if self.category_edit_mode.is_some() {
+            self.cancel_category_editor();
+            self.pending_update = PanelUpdate::redraw();
+            self.pending_update.log_event = Some("CATEGORY_EDIT_CANCELLED".to_string());
+            return true;
+        }
+        if self.category_menu_open.is_some() {
+            self.close_category_menu();
+            self.pending_update = PanelUpdate::redraw();
+            return true;
+        }
+        false
     }
 
     pub fn is_settings_open(&self) -> bool {
@@ -803,7 +959,8 @@ impl IslandPanel {
 
     pub fn has_focused_text_input(&self) -> bool {
         self.note_editor.is_focused()
-            || self.theme_file_input.is_focused()
+            || self.quick_capture_editor.is_focused()
+            || self.category_input.is_focused()
             || self.notes_dir_input.is_focused()
             || self.hotkey_new_input.is_focused()
             || self.hotkey_toggle_input.is_focused()
@@ -816,7 +973,8 @@ impl IslandPanel {
 
     pub fn is_composing(&self) -> bool {
         self.note_editor.is_composing()
-            || self.theme_file_input.is_composing()
+            || self.quick_capture_editor.is_composing()
+            || self.category_input.is_composing()
             || self.notes_dir_input.is_composing()
             || self.hotkey_new_input.is_composing()
             || self.hotkey_toggle_input.is_composing()
@@ -830,7 +988,8 @@ impl IslandPanel {
     pub fn is_capturing_pointer(&self) -> bool {
         self.dragging_content
             || self.note_editor.is_selecting_with_mouse()
-            || self.theme_file_input.is_selecting_with_mouse()
+            || self.quick_capture_editor.is_selecting_with_mouse()
+            || self.category_input.is_selecting_with_mouse()
             || self.notes_dir_input.is_selecting_with_mouse()
             || self.hotkey_new_input.is_selecting_with_mouse()
             || self.hotkey_toggle_input.is_selecting_with_mouse()
@@ -839,7 +998,7 @@ impl IslandPanel {
             || self.imap_port_input.is_selecting_with_mouse()
             || self.password_input.is_selecting_with_mouse()
             || self.webmail_url_input.is_selecting_with_mouse()
-            || self.notes_list.scroll.is_dragging()
+            || self.stream_scroll.is_dragging()
             || self.markdown_view.scroll.is_dragging()
             || self.mail_list.scroll.is_dragging()
             || self.mail_reader_scroll.is_dragging()
@@ -847,14 +1006,12 @@ impl IslandPanel {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.notes_list.scroll.is_animating()
+        self.stream_scroll.is_animating()
             || self.markdown_view.scroll.is_animating()
             || self.mail_list.scroll.is_animating()
             || self.mail_reader_scroll.is_animating()
             || self.settings_scroll.is_animating()
             || self.switch_autostart.is_animating()
-            || self.switch_dark_mode.is_animating()
-            || self.switch_split_bubble.is_animating()
             || self.switch_edit_lock.is_animating()
             || self.switch_hotkey_new.is_animating()
             || self.switch_hotkey_toggle.is_animating()
@@ -868,15 +1025,16 @@ impl IslandPanel {
         let pad = 14.0;
         let inner_w = (width_dip - pad * 2.0).max(160.0);
 
-        // Top header bar
+        // Browser-style top bar: categories left, mail + single settings right.
         self.tab_bar
-            .layout(RectDip::from_xywh(pad, 12.0, inner_w, 28.0));
+            .layout(RectDip::from_xywh(pad, 8.0, inner_w, 30.0));
 
-        // Optional update notification banner directly under the header bar
         let has_update_banner = self.active_update_notice().is_some();
         let update_banner_h = if has_update_banner { 28.0 } else { 0.0 };
-        let update_banner_gap = if has_update_banner { 6.0 } else { 0.0 };
-        self.update_banner_rect = RectDip::from_xywh(pad, 52.0, inner_w, update_banner_h);
+        // 8 DIP breathing gap between the 26 DIP category capsules (top 10) and the frame.
+        let header_bottom = 44.0;
+        self.update_banner_rect =
+            RectDip::from_xywh(pad, header_bottom + 2.0, inner_w, update_banner_h);
         if has_update_banner {
             let dis_w = 40.0;
             let dl_w = 78.0;
@@ -899,47 +1057,45 @@ impl IslandPanel {
             self.update_dismiss_btn.set_rect(RectDip::default());
         }
 
-        let content_top = 52.0 + update_banner_h + update_banner_gap;
+        let content_top = header_bottom
+            + if has_update_banner {
+                2.0 + update_banner_h + 4.0
+            } else {
+                0.0
+            };
         let footer_h = 24.0;
         let action_bar_h = 28.0;
         let action_bar_top = height_dip - footer_h - action_bar_h - 4.0;
 
-        // Optional sync conflict warning banner (Notes List & Reader)
+        // 1. Notes List view: one continuous writing surface (saved plain-text lines
+        //    followed by the inline input) inside a full four-sided rounded frame.
+        let notes_box_top = content_top;
+        let notes_box_bottom = (height_dip - footer_h - 4.0).max(notes_box_top + 120.0);
+        self.notes_box_rect = RectDip::new(pad, notes_box_top, pad + inner_w, notes_box_bottom);
+
         let banner_h = if self.conflicts.is_empty() { 0.0 } else { 26.0 };
         let banner_gap = if self.conflicts.is_empty() { 0.0 } else { 6.0 };
-        self.conflict_banner_rect = RectDip::from_xywh(pad, content_top, inner_w, banner_h);
-        let notes_body_top = content_top + banner_h + banner_gap;
-
-        // 1. Notes List view
-        let notes_list_bottom = (action_bar_top - 8.0).max(notes_body_top + 60.0);
-        let notes_list_rect = RectDip::new(pad, notes_body_top, pad + inner_w, notes_list_bottom);
-        self.notes_list.set_viewport(notes_list_rect);
-
-        let btn_gap = 6.0;
-        let del_w = 32.0;
-        let tri_w = ((inner_w - del_w - btn_gap * 3.0) / 3.0).max(52.0);
-        self.note_open_btn
-            .set_rect(RectDip::from_xywh(pad, action_bar_top, tri_w, action_bar_h));
-        self.note_edit_btn.set_rect(RectDip::from_xywh(
-            pad + tri_w + btn_gap,
-            action_bar_top,
-            tri_w,
-            action_bar_h,
+        let list_banner_top = notes_box_top + 8.0;
+        let stream_banner = if self.conflicts.is_empty() {
+            0.0
+        } else {
+            banner_h + banner_gap
+        };
+        let stream_top = notes_box_top + 14.0 + stream_banner;
+        let stream_bottom = (notes_box_bottom - 14.0).max(stream_top + 40.0);
+        self.stream_scroll.set_viewport(RectDip::new(
+            pad + 16.0,
+            stream_top,
+            pad + inner_w - 16.0,
+            stream_bottom,
         ));
-        self.note_new_btn.set_rect(RectDip::from_xywh(
-            pad + (tri_w + btn_gap) * 2.0,
-            action_bar_top,
-            tri_w,
-            action_bar_h,
-        ));
-        self.note_delete_btn.set_rect(RectDip::from_xywh(
-            pad + inner_w - del_w,
-            action_bar_top,
-            del_w,
-            action_bar_h,
-        ));
+        self.relayout_stream(None);
+        self.stream_layout_dirty = true;
+        self.layout_category_controls();
 
         // 2. Notes Reader view
+        let reader_banner_top = content_top;
+        let notes_body_top = reader_banner_top + banner_h + banner_gap;
         let header_h = 26.0;
         self.reader_list_btn
             .set_rect(RectDip::from_xywh(pad, notes_body_top, 74.0, header_h));
@@ -959,6 +1115,13 @@ impl IslandPanel {
         let md_bottom = (height_dip - footer_h - 4.0).max(md_top + 60.0);
         self.markdown_view
             .set_viewport(RectDip::new(pad, md_top, pad + inner_w, md_bottom));
+        if self.notes_view == NotesSubView::List {
+            self.conflict_banner_rect =
+                RectDip::from_xywh(pad + 10.0, list_banner_top, inner_w - 20.0, banner_h);
+        } else {
+            self.conflict_banner_rect =
+                RectDip::from_xywh(pad, reader_banner_top, inner_w, banner_h.max(26.0));
+        }
 
         // 3. Notes Editor view
         self.note_back_btn
@@ -999,7 +1162,6 @@ impl IslandPanel {
         let mail_list_rect = RectDip::new(pad, mail_list_top, pad + inner_w, mail_list_bottom);
         self.mail_list.set_viewport(mail_list_rect);
 
-        // Empty-state CTA button centered inside mail list viewport
         let cta_w = 132.0;
         let cta_h = 30.0;
         self.mail_empty_config_btn.set_rect(RectDip::from_xywh(
@@ -1046,17 +1208,18 @@ impl IslandPanel {
             .active_mail()
             .and_then(|m| m.otp_code.as_ref())
             .is_some();
-        let otp_card_h = if has_active_otp { 42.0 } else { 0.0 };
+        let otp_card_h = if has_active_otp { 56.0 } else { 0.0 };
         let otp_gap = if has_active_otp { 6.0 } else { 0.0 };
         let otp_top = content_top + 32.0;
         self.mail_reader_otp_card_rect = RectDip::from_xywh(pad, otp_top, inner_w, otp_card_h);
         if has_active_otp {
             let copy_btn_w = 88.0;
+            let copy_btn_h = 28.0;
             self.mail_reader_copy_btn.set_rect(RectDip::from_xywh(
                 pad + inner_w - copy_btn_w - 8.0,
-                otp_top + (otp_card_h - 26.0) * 0.5,
+                otp_top + (otp_card_h - copy_btn_h) * 0.5,
                 copy_btn_w,
-                26.0,
+                copy_btn_h,
             ));
         } else {
             self.mail_reader_copy_btn.set_rect(RectDip::default());
@@ -1104,6 +1267,65 @@ impl IslandPanel {
         self.layout_settings_children();
     }
 
+    fn layout_category_controls(&mut self) {
+        self.category_menu_rect = RectDip::default();
+        self.category_menu_rename_rect = RectDip::default();
+        self.category_menu_delete_rect = RectDip::default();
+        if let Some(mode) = self.category_edit_mode.clone() {
+            let tabs_area = self.tab_bar.tabs_area();
+            let (mut x, y, mut w) = match mode {
+                CategoryEditMode::Adding => {
+                    let add = self.tab_bar.add_category_rect();
+                    (
+                        (tabs_area.right - 88.0).max(tabs_area.left),
+                        add.top + 2.0,
+                        88.0,
+                    )
+                }
+                CategoryEditMode::Renaming(idx) => {
+                    let r = self.tab_bar.category_rect(idx).unwrap_or(tabs_area);
+                    (r.left.max(tabs_area.left), r.top + 2.0, r.width().max(88.0))
+                }
+            };
+            if x + w > tabs_area.right {
+                x = (tabs_area.right - w).max(tabs_area.left);
+            }
+            w = w.min(tabs_area.width().max(60.0));
+            let rect = RectDip::from_xywh(x, y, w, 26.0);
+            self.category_input_rect = rect;
+            self.category_input.set_rect(rect);
+        } else {
+            self.category_input_rect = RectDip::default();
+            self.category_input.set_rect(RectDip::default());
+        }
+        if let Some(idx) = self.category_menu_open
+            && let Some(tab_r) = self.tab_bar.category_rect(idx)
+        {
+            let tabs = self.tab_bar.tabs_area();
+            let menu_w = 94.0;
+            let menu_h = 64.0;
+            let x = tab_r
+                .left
+                .clamp(tabs.left, (tabs.right - menu_w).max(tabs.left));
+            let y = tab_r.bottom + 4.0;
+            self.category_menu_rect = RectDip::from_xywh(x, y, menu_w, menu_h);
+            self.category_menu_rename_rect =
+                RectDip::from_xywh(x + 10.0, y + 4.0, menu_w - 18.0, 26.0);
+            self.category_menu_delete_rect =
+                RectDip::from_xywh(x + 10.0, y + 32.0, menu_w - 18.0, 26.0);
+        }
+    }
+
+    fn scroll_mail_form_into_view(&mut self) {
+        self.layout_settings_children();
+        let target_top = self.settings_scroll.viewport.top + 4.0;
+        let delta = self.mail_form_rect.top - target_top;
+        let max_scroll = self.settings_scroll.max_scroll();
+        let next = (self.settings_scroll.scroll_y() + delta).clamp(0.0, max_scroll);
+        self.settings_scroll.set_scroll_immediate(next);
+        self.layout_settings_children();
+    }
+
     fn layout_settings_children(&mut self) {
         let vp = self.settings_scroll.viewport;
         let scroll_y = self.settings_scroll.scroll_y();
@@ -1115,10 +1337,10 @@ impl IslandPanel {
         let x = vp.left;
         let w = (vp.width() - right_reserve).max(120.0);
         let mut y = vp.top + 2.0 - scroll_y;
-
-        // Section 1: Theme buttons row + external theme.toml path picker
-        y += 18.0;
         let gap = 6.0;
+
+        // Section 1: Theme buttons row (导入 TOML opens the native picker directly)
+        y += 18.0;
         let btn_w = (w - gap * 2.0) / 3.0;
         self.theme_dark_btn
             .set_rect(RectDip::from_xywh(x, y, btn_w, 28.0));
@@ -1126,25 +1348,13 @@ impl IslandPanel {
             .set_rect(RectDip::from_xywh(x + btn_w + gap, y, btn_w, 28.0));
         self.theme_toml_btn
             .set_rect(RectDip::from_xywh(x + (btn_w + gap) * 2.0, y, btn_w, 28.0));
-        y += 38.0 + 18.0;
-
+        y += 28.0 + 12.0;
         let browse_w = 54.0;
         let path_w = (w - browse_w - gap).max(100.0);
-        self.theme_file_input
-            .set_rect(RectDip::from_xywh(x, y, path_w, 30.0));
-        self.theme_browse_btn
-            .set_rect(RectDip::from_xywh(x + path_w + gap, y, browse_w, 30.0));
-        y += 30.0 + 14.0;
 
-        // Section 2: Switches (autostart, appearance, interaction, global hotkeys & updates)
+        // Section 2: Switches (no duplicate dark-mode switch; changes autosave)
         let sw_h = 36.0;
         self.switch_autostart
-            .set_row_rect(RectDip::from_xywh(x, y, w, sw_h));
-        y += sw_h + 4.0;
-        self.switch_dark_mode
-            .set_row_rect(RectDip::from_xywh(x, y, w, sw_h));
-        y += sw_h + 4.0;
-        self.switch_split_bubble
             .set_row_rect(RectDip::from_xywh(x, y, w, sw_h));
         y += sw_h + 4.0;
         self.switch_edit_lock
@@ -1166,20 +1376,19 @@ impl IslandPanel {
             .set_rect(RectDip::from_xywh(x, y, path_w, 30.0));
         self.notes_dir_browse_btn
             .set_rect(RectDip::from_xywh(x + path_w + gap, y, browse_w, 30.0));
-        y += 30.0 + 24.0;
-
+        y += 30.0 + 10.0;
+        y += 18.0;
         self.hotkey_new_input
             .set_rect(RectDip::from_xywh(x, y, w, 30.0));
-        y += 30.0 + 24.0;
-
+        y += 30.0 + 10.0;
+        y += 18.0;
         self.hotkey_toggle_input
             .set_rect(RectDip::from_xywh(x, y, w, 30.0));
-        y += 30.0 + 24.0;
+        y += 30.0 + 14.0;
 
-        // Section 4: Mail Accounts Manager (M4)
+        // Section 4: Mail accounts manager (rows + collapsible focused form card)
         self.mail_section_scroll_y = ((y + scroll_y) - vp.top - 4.0).max(0.0);
-        y += 20.0; // Section title space
-
+        y += 20.0;
         self.mail_account_rows.clear();
         for acc in &self.mail_accounts {
             let row_rect = RectDip::from_xywh(x, y, w, 34.0);
@@ -1187,66 +1396,116 @@ impl IslandPanel {
             y += 38.0;
         }
         if !self.mail_accounts.is_empty() {
-            y += 6.0;
+            y += 4.0;
         }
 
-        // Account editor form (20 dip for form_title + 20 dip for email_input's own label)
-        y += 38.0;
-        self.email_input.set_rect(RectDip::from_xywh(x, y, w, 30.0));
-        y += 30.0 + 24.0;
-
-        let port_w = 82.0;
-        let host_w = (w - port_w - gap).max(100.0);
-        self.imap_host_input
-            .set_rect(RectDip::from_xywh(x, y, host_w, 30.0));
-        self.imap_port_input
-            .set_rect(RectDip::from_xywh(x + host_w + gap, y, port_w, 30.0));
-        y += 30.0 + 24.0;
-
-        self.password_input
-            .set_rect(RectDip::from_xywh(x, y, w, 30.0));
-        y += 30.0 + 24.0;
-
-        self.webmail_url_input
-            .set_rect(RectDip::from_xywh(x, y, w, 30.0));
-        y += 30.0 + 10.0;
-
+        // Reset card child rects first.
+        self.email_input.set_rect(RectDip::default());
+        self.imap_host_input.set_rect(RectDip::default());
+        self.imap_port_input.set_rect(RectDip::default());
+        self.password_input.set_rect(RectDip::default());
+        self.webmail_url_input.set_rect(RectDip::default());
         self.switch_mail_open_client
-            .set_row_rect(RectDip::from_xywh(x, y, w, sw_h));
-        y += sw_h + 8.0;
+            .set_row_rect(RectDip::default());
+        self.mail_acc_add_btn.set_rect(RectDip::default());
+        self.mail_acc_test_btn.set_rect(RectDip::default());
+        self.mail_acc_next_btn.set_rect(RectDip::default());
+        self.mail_acc_back_btn.set_rect(RectDip::default());
+        self.mail_acc_save_btn.set_rect(RectDip::default());
+        self.mail_acc_cancel_btn.set_rect(RectDip::default());
+        self.mail_acc_delete_btn.set_rect(RectDip::default());
 
-        let acc_btn_w = (w - gap * 2.0) / 3.0;
-        self.mail_acc_save_btn
-            .set_rect(RectDip::from_xywh(x, y, acc_btn_w, 28.0));
-        self.mail_acc_new_btn
-            .set_rect(RectDip::from_xywh(x + acc_btn_w + gap, y, acc_btn_w, 28.0));
-        self.mail_acc_delete_btn.set_rect(RectDip::from_xywh(
-            x + (acc_btn_w + gap) * 2.0,
-            y,
-            acc_btn_w,
-            28.0,
-        ));
-        y += 38.0;
+        if !self.mail_form_open {
+            self.mail_form_rect = RectDip::default();
+            self.mail_acc_add_btn
+                .set_rect(RectDip::from_xywh(x, y, w, 34.0));
+            y += 34.0 + 26.0;
+        } else {
+            let card_left = x;
+            let card_top = y;
+            let ix = x + 10.0;
+            let iw = (w - 20.0).max(100.0);
+            let mut cy = card_top + 10.0 + 18.0 + 4.0 + 14.0 + 8.0;
+            let line_gap = 18.0;
+            if self.mail_form_step <= 1 {
+                cy += line_gap;
+                self.email_input
+                    .set_rect(RectDip::from_xywh(ix, cy, iw, 30.0));
+                cy += 30.0
+                    + if self.mail_email_error.is_some() {
+                        16.0
+                    } else {
+                        4.0
+                    };
+                cy += line_gap;
+                let port_w = 82.0;
+                let host_w = (iw - port_w - gap).max(100.0);
+                self.imap_host_input
+                    .set_rect(RectDip::from_xywh(ix, cy, host_w, 30.0));
+                self.imap_port_input.set_rect(RectDip::from_xywh(
+                    ix + host_w + gap,
+                    cy,
+                    port_w,
+                    30.0,
+                ));
+                cy += 30.0 + 10.0;
+                let bw = (iw - gap) / 2.0;
+                self.mail_acc_next_btn
+                    .set_rect(RectDip::from_xywh(ix, cy, bw, 28.0));
+                self.mail_acc_cancel_btn
+                    .set_rect(RectDip::from_xywh(ix + bw + gap, cy, bw, 28.0));
+                cy += 28.0 + 10.0;
+            } else {
+                // Step 2: auth code + webmail + open preference
+                cy += line_gap;
+                self.password_input
+                    .set_rect(RectDip::from_xywh(ix, cy, iw, 30.0));
+                cy += 30.0 + 16.0;
+                cy += line_gap;
+                self.webmail_url_input
+                    .set_rect(RectDip::from_xywh(ix, cy, iw, 30.0));
+                cy += 30.0 + 10.0;
+                self.switch_mail_open_client
+                    .set_row_rect(RectDip::from_xywh(ix, cy, iw, sw_h));
+                cy += sw_h + 8.0;
+                let bw = (iw - gap) / 2.0;
+                self.mail_acc_test_btn
+                    .set_rect(RectDip::from_xywh(ix, cy, bw, 28.0));
+                self.mail_acc_save_btn
+                    .set_rect(RectDip::from_xywh(ix + bw + gap, cy, bw, 28.0));
+                cy += 28.0 + gap;
+                let back_w = 58.0;
+                self.mail_acc_back_btn
+                    .set_rect(RectDip::from_xywh(ix, cy, back_w, 24.0));
+                let mut bx = ix + back_w + gap;
+                if self.editing_account_id.is_some() {
+                    let del_w = 78.0;
+                    self.mail_acc_delete_btn
+                        .set_rect(RectDip::from_xywh(bx, cy, del_w, 24.0));
+                    bx += del_w + gap;
+                }
+                self.mail_acc_cancel_btn.set_rect(RectDip::from_xywh(
+                    bx,
+                    cy,
+                    (ix + iw - bx).max(48.0),
+                    24.0,
+                ));
+                cy += 24.0 + 10.0;
+            }
+            self.mail_form_rect = RectDip::new(card_left, card_top, card_left + w, cy);
+            y = cy + 10.0;
+        }
 
-        // Section 5: General settings footer buttons row
-        let act_w = (w - gap * 2.0) / 3.0;
-        self.settings_apply_btn
-            .set_rect(RectDip::from_xywh(x, y, act_w, 28.0));
-        self.settings_check_update_btn.set_rect(RectDip::from_xywh(
-            x + act_w + gap,
-            y,
-            act_w,
-            28.0,
-        ));
-        self.settings_reset_btn.set_rect(RectDip::from_xywh(
-            x + (act_w + gap) * 2.0,
-            y,
-            act_w,
-            28.0,
-        ));
-        y += 34.0;
+        // Footer note + actions (no Apply button; every control autosaves)
+        y += 14.0;
+        let action_w = (w - gap) / 2.0;
+        self.settings_check_update_btn
+            .set_rect(RectDip::from_xywh(x, y, action_w, 28.0));
+        self.settings_reset_btn
+            .set_rect(RectDip::from_xywh(x + action_w + gap, y, action_w, 28.0));
+        y += 28.0 + 8.0;
 
-        let total_content_h = (y + scroll_y) - vp.top + 4.0;
+        let total_content_h = (y + scroll_y) - vp.top + 6.0;
         self.settings_scroll.set_content_height(total_content_h);
     }
 
@@ -1272,6 +1531,9 @@ impl IslandPanel {
         dpi_scale: f32,
     ) -> CursorKind {
         let pt = self.client_px_to_panel_dip(client_x_px, client_y_px, panel_offset_px, dpi_scale);
+        if self.category_input_rect.contains(pt) && self.category_input.hit_text_area(pt) {
+            return CursorKind::IBeam;
+        }
         if self.tab_bar.hit_interactive(pt) {
             return CursorKind::Hand;
         }
@@ -1280,10 +1542,12 @@ impl IslandPanel {
         {
             return CursorKind::Hand;
         }
+        if self.category_menu_open.is_some() && self.category_menu_rect.contains(pt) {
+            return CursorKind::Hand;
+        }
         if self.tab_bar.settings_open {
             if self.settings_scroll.viewport.contains(pt) {
-                if self.theme_file_input.hit_text_area(pt)
-                    || self.notes_dir_input.hit_text_area(pt)
+                if self.notes_dir_input.hit_text_area(pt)
                     || self.hotkey_new_input.hit_text_area(pt)
                     || self.hotkey_toggle_input.hit_text_area(pt)
                     || self.email_input.hit_text_area(pt)
@@ -1299,21 +1563,21 @@ impl IslandPanel {
                     || self.theme_dark_btn.hit_test(pt)
                     || self.theme_light_btn.hit_test(pt)
                     || self.theme_toml_btn.hit_test(pt)
-                    || self.theme_browse_btn.hit_test(pt)
                     || self.switch_autostart.hit_test(pt)
-                    || self.switch_dark_mode.hit_test(pt)
-                    || self.switch_split_bubble.hit_test(pt)
                     || self.switch_edit_lock.hit_test(pt)
                     || self.switch_hotkey_new.hit_test(pt)
                     || self.switch_hotkey_toggle.hit_test(pt)
                     || self.switch_update_auto.hit_test(pt)
                     || self.notes_dir_browse_btn.hit_test(pt)
                     || self.switch_mail_open_client.hit_test(pt)
+                    || self.mail_acc_add_btn.hit_test(pt)
+                    || self.mail_acc_test_btn.hit_test(pt)
+                    || self.mail_acc_next_btn.hit_test(pt)
+                    || self.mail_acc_back_btn.hit_test(pt)
                     || self.mail_acc_save_btn.hit_test(pt)
-                    || self.mail_acc_new_btn.hit_test(pt)
+                    || self.mail_acc_cancel_btn.hit_test(pt)
                     || self.mail_acc_delete_btn.hit_test(pt)
                     || self.mail_account_rows.iter().any(|(_, r)| r.contains(pt))
-                    || self.settings_apply_btn.hit_test(pt)
                     || self.settings_check_update_btn.hit_test(pt)
                     || self.settings_reset_btn.hit_test(pt)
                     || self.settings_scroll.hit_scrollbar(pt)
@@ -1327,13 +1591,19 @@ impl IslandPanel {
         match self.tab_bar.active_tab {
             PanelTab::Notes => match self.notes_view {
                 NotesSubView::List => {
-                    if self.notes_list.hit_interactive(pt)
-                        || self.note_open_btn.hit_test(pt)
-                        || self.note_edit_btn.hit_test(pt)
-                        || self.note_new_btn.hit_test(pt)
-                        || self.note_delete_btn.hit_test(pt)
+                    if self.stream_scroll.hit_scrollbar(pt)
+                        || self.category_menu_open.is_some()
+                        || self.stream_line_at(pt).is_some()
                     {
                         CursorKind::Hand
+                    } else if self.quick_capture_editor.hit_test_box(
+                        client_x_px,
+                        client_y_px,
+                        panel_offset_px,
+                        dpi_scale,
+                    ) || self.notes_box_rect.contains(pt)
+                    {
+                        CursorKind::IBeam
                     } else {
                         CursorKind::Arrow
                     }
@@ -1421,8 +1691,21 @@ impl IslandPanel {
                 self.note_editor
                     .set_focused(hwnd, true, dwrite, panel_offset_px, dpi_scale);
             }
-            ActiveTextTarget::ThemeFileInput if self.tab_bar.settings_open => {
-                self.theme_file_input
+            ActiveTextTarget::QuickCapture
+                if !self.tab_bar.settings_open
+                    && self.tab_bar.active_tab == PanelTab::Notes
+                    && self.notes_view == NotesSubView::List =>
+            {
+                self.quick_capture_editor.set_focused(
+                    hwnd,
+                    true,
+                    dwrite,
+                    panel_offset_px,
+                    dpi_scale,
+                );
+            }
+            ActiveTextTarget::CategoryInput if self.category_edit_mode.is_some() => {
+                self.category_input
                     .set_focused(hwnd, true, dwrite, panel_offset_px, dpi_scale);
             }
             ActiveTextTarget::NotesDirInput if self.tab_bar.settings_open => {
@@ -1475,7 +1758,9 @@ impl IslandPanel {
     ) {
         self.note_editor
             .set_focused(hwnd, false, dwrite, panel_offset_px, dpi_scale);
-        self.theme_file_input
+        self.quick_capture_editor
+            .set_focused(hwnd, false, dwrite, panel_offset_px, dpi_scale);
+        self.category_input
             .set_focused(hwnd, false, dwrite, panel_offset_px, dpi_scale);
         self.notes_dir_input
             .set_focused(hwnd, false, dwrite, panel_offset_px, dpi_scale);
@@ -1497,7 +1782,8 @@ impl IslandPanel {
 
     pub fn reset_caret_blink(&mut self) {
         self.note_editor.reset_caret_blink();
-        self.theme_file_input.reset_caret_blink();
+        self.quick_capture_editor.reset_caret_blink();
+        self.category_input.reset_caret_blink();
         self.notes_dir_input.reset_caret_blink();
         self.hotkey_new_input.reset_caret_blink();
         self.hotkey_toggle_input.reset_caret_blink();
@@ -1510,7 +1796,8 @@ impl IslandPanel {
 
     pub fn on_blink_tick(&mut self) -> bool {
         self.note_editor.on_blink_tick()
-            || self.theme_file_input.on_blink_tick()
+            || self.quick_capture_editor.on_blink_tick()
+            || self.category_input.on_blink_tick()
             || self.notes_dir_input.on_blink_tick()
             || self.hotkey_new_input.on_blink_tick()
             || self.hotkey_toggle_input.on_blink_tick()
@@ -1531,8 +1818,11 @@ impl IslandPanel {
         if self.note_editor.is_focused() {
             self.note_editor
                 .sync_ime(hwnd, dwrite, panel_offset_px, dpi_scale);
-        } else if self.theme_file_input.is_focused() {
-            self.theme_file_input
+        } else if self.quick_capture_editor.is_focused() {
+            self.quick_capture_editor
+                .sync_ime(hwnd, dwrite, panel_offset_px, dpi_scale);
+        } else if self.category_input.is_focused() {
+            self.category_input
                 .sync_ime(hwnd, dwrite, panel_offset_px, dpi_scale);
         } else if self.notes_dir_input.is_focused() {
             self.notes_dir_input
@@ -1563,7 +1853,10 @@ impl IslandPanel {
 
     pub fn tick(&mut self, dt_ms: f32) -> PanelUpdate {
         let mut changed = false;
-        changed |= self.notes_list.tick(dt_ms);
+        if self.stream_scroll.tick(dt_ms) {
+            self.sync_stream_geometry();
+            changed = true;
+        }
         changed |= self.markdown_view.tick(dt_ms);
         changed |= self.mail_list.tick(dt_ms);
         changed |= self.mail_reader_scroll.tick(dt_ms);
@@ -1572,8 +1865,6 @@ impl IslandPanel {
             changed = true;
         }
         changed |= self.switch_autostart.tick(dt_ms);
-        changed |= self.switch_dark_mode.tick(dt_ms);
-        changed |= self.switch_split_bubble.tick(dt_ms);
         changed |= self.switch_edit_lock.tick(dt_ms);
         changed |= self.switch_hotkey_new.tick(dt_ms);
         changed |= self.switch_hotkey_toggle.tick(dt_ms);
@@ -1618,19 +1909,7 @@ impl IslandPanel {
                 changed |= self.theme_dark_btn.on_mouse_move(eff_pt);
                 changed |= self.theme_light_btn.on_mouse_move(eff_pt);
                 changed |= self.theme_toml_btn.on_mouse_move(eff_pt);
-                changed |= self.theme_file_input.on_mouse_move(
-                    hwnd,
-                    eff_pt,
-                    client_x_px,
-                    client_y_px,
-                    dwrite,
-                    panel_offset_px,
-                    dpi_scale,
-                );
-                changed |= self.theme_browse_btn.on_mouse_move(eff_pt);
                 changed |= self.switch_autostart.on_mouse_move(eff_pt);
-                changed |= self.switch_dark_mode.on_mouse_move(eff_pt);
-                changed |= self.switch_split_bubble.on_mouse_move(eff_pt);
                 changed |= self.switch_edit_lock.on_mouse_move(eff_pt);
                 changed |= self.switch_hotkey_new.on_mouse_move(eff_pt);
                 changed |= self.switch_hotkey_toggle.on_mouse_move(eff_pt);
@@ -1709,8 +1988,12 @@ impl IslandPanel {
                     dpi_scale,
                 );
                 changed |= self.switch_mail_open_client.on_mouse_move(eff_pt);
+                changed |= self.mail_acc_add_btn.on_mouse_move(eff_pt);
+                changed |= self.mail_acc_test_btn.on_mouse_move(eff_pt);
+                changed |= self.mail_acc_next_btn.on_mouse_move(eff_pt);
+                changed |= self.mail_acc_back_btn.on_mouse_move(eff_pt);
                 changed |= self.mail_acc_save_btn.on_mouse_move(eff_pt);
-                changed |= self.mail_acc_new_btn.on_mouse_move(eff_pt);
+                changed |= self.mail_acc_cancel_btn.on_mouse_move(eff_pt);
                 changed |= self.mail_acc_delete_btn.on_mouse_move(eff_pt);
                 let next_hover_acc = self
                     .mail_account_rows
@@ -1721,7 +2004,6 @@ impl IslandPanel {
                     self.hovered_mail_account_id = next_hover_acc;
                     changed = true;
                 }
-                changed |= self.settings_apply_btn.on_mouse_move(eff_pt);
                 changed |= self.settings_check_update_btn.on_mouse_move(eff_pt);
                 changed |= self.settings_reset_btn.on_mouse_move(eff_pt);
             }
@@ -1729,11 +2011,26 @@ impl IslandPanel {
             match self.tab_bar.active_tab {
                 PanelTab::Notes => match self.notes_view {
                     NotesSubView::List => {
-                        changed |= self.notes_list.on_mouse_move(pt);
-                        changed |= self.note_open_btn.on_mouse_move(pt);
-                        changed |= self.note_edit_btn.on_mouse_move(pt);
-                        changed |= self.note_new_btn.on_mouse_move(pt);
-                        changed |= self.note_delete_btn.on_mouse_move(pt);
+                        changed |= self.stream_scroll.on_mouse_move(pt);
+                        changed |= self.category_input.on_mouse_move(
+                            hwnd,
+                            pt,
+                            client_x_px,
+                            client_y_px,
+                            dwrite,
+                            panel_offset_px,
+                            dpi_scale,
+                        );
+                        if self.quick_capture_editor.is_selecting_with_mouse() {
+                            changed |= self.quick_capture_editor.on_mouse_move(
+                                hwnd,
+                                client_x_px,
+                                client_y_px,
+                                dwrite,
+                                panel_offset_px,
+                                dpi_scale,
+                            );
+                        }
                     }
                     NotesSubView::Reader => {
                         changed |= self.reader_list_btn.on_mouse_move(pt);
@@ -1788,12 +2085,12 @@ impl IslandPanel {
 
     pub fn on_mouse_leave(&mut self) -> PanelUpdate {
         let mut changed = self.tab_bar.on_mouse_leave();
-        changed |= self.notes_list.on_mouse_leave();
+        if self.pressed_stream_line.take().is_some() {
+            changed = true;
+        }
+        changed |= self.stream_scroll.on_mouse_leave();
         changed |= self.markdown_view.on_mouse_leave();
-        changed |= self.note_open_btn.on_mouse_leave();
-        changed |= self.note_edit_btn.on_mouse_leave();
-        changed |= self.note_new_btn.on_mouse_leave();
-        changed |= self.note_delete_btn.on_mouse_leave();
+        changed |= self.category_input.on_mouse_leave();
         changed |= self.reader_list_btn.on_mouse_leave();
         changed |= self.reader_edit_btn.on_mouse_leave();
         changed |= self.reader_delete_btn.on_mouse_leave();
@@ -1819,11 +2116,7 @@ impl IslandPanel {
         changed |= self.theme_dark_btn.on_mouse_leave();
         changed |= self.theme_light_btn.on_mouse_leave();
         changed |= self.theme_toml_btn.on_mouse_leave();
-        changed |= self.theme_file_input.on_mouse_leave();
-        changed |= self.theme_browse_btn.on_mouse_leave();
         changed |= self.switch_autostart.on_mouse_leave();
-        changed |= self.switch_dark_mode.on_mouse_leave();
-        changed |= self.switch_split_bubble.on_mouse_leave();
         changed |= self.switch_edit_lock.on_mouse_leave();
         changed |= self.switch_hotkey_new.on_mouse_leave();
         changed |= self.switch_hotkey_toggle.on_mouse_leave();
@@ -1838,13 +2131,16 @@ impl IslandPanel {
         changed |= self.imap_port_input.on_mouse_leave();
         changed |= self.password_input.on_mouse_leave();
         changed |= self.webmail_url_input.on_mouse_leave();
+        changed |= self.mail_acc_add_btn.on_mouse_leave();
+        changed |= self.mail_acc_test_btn.on_mouse_leave();
+        changed |= self.mail_acc_next_btn.on_mouse_leave();
+        changed |= self.mail_acc_back_btn.on_mouse_leave();
         changed |= self.mail_acc_save_btn.on_mouse_leave();
-        changed |= self.mail_acc_new_btn.on_mouse_leave();
+        changed |= self.mail_acc_cancel_btn.on_mouse_leave();
         changed |= self.mail_acc_delete_btn.on_mouse_leave();
         if self.hovered_mail_account_id.take().is_some() {
             changed = true;
         }
-        changed |= self.settings_apply_btn.on_mouse_leave();
         changed |= self.settings_check_update_btn.on_mouse_leave();
         changed |= self.settings_reset_btn.on_mouse_leave();
         PanelUpdate {
@@ -1867,6 +2163,43 @@ impl IslandPanel {
         dpi_scale: f32,
     ) -> (bool, PanelUpdate) {
         let pt = self.client_px_to_panel_dip(client_x_px, client_y_px, panel_offset_px, dpi_scale);
+
+        if self.category_edit_mode.is_some() {
+            if self.category_input.on_mouse_down(
+                hwnd,
+                pt,
+                client_x_px,
+                client_y_px,
+                shift,
+                dwrite,
+                panel_offset_px,
+                dpi_scale,
+            ) {
+                self.active_text = ActiveTextTarget::CategoryInput;
+                self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                self.dragging_content = true;
+                let mut u = PanelUpdate::redraw();
+                u.commands.push(PanelCommand::RequestWindowActivate);
+                return (true, u);
+            }
+            let mut u = PanelUpdate::redraw();
+            self.commit_category_editor(&mut u);
+            self.blur_all_text_inputs(hwnd, dwrite, panel_offset_px, dpi_scale);
+            self.active_text = ActiveTextTarget::None;
+            self.dragging_content = true;
+            return (true, u);
+        }
+
+        if self.category_menu_open.is_some() {
+            if self.category_menu_rect.contains(pt) {
+                self.dragging_content = true;
+                return (true, PanelUpdate::redraw());
+            }
+            self.close_category_menu();
+            let u = PanelUpdate::redraw();
+            self.layout(self.width_dip, self.height_dip);
+            return (true, u);
+        }
 
         if self.tab_bar.on_mouse_down(pt) {
             self.dragging_content = true;
@@ -1893,18 +2226,7 @@ impl IslandPanel {
                 return (true, u);
             }
 
-            let text_hit = if self.theme_file_input.on_mouse_down(
-                hwnd,
-                pt,
-                client_x_px,
-                client_y_px,
-                shift,
-                dwrite,
-                panel_offset_px,
-                dpi_scale,
-            ) {
-                Some(ActiveTextTarget::ThemeFileInput)
-            } else if self.notes_dir_input.on_mouse_down(
+            let text_hit = if self.notes_dir_input.on_mouse_down(
                 hwnd,
                 pt,
                 client_x_px,
@@ -2019,20 +2341,20 @@ impl IslandPanel {
                 || self.theme_dark_btn.on_mouse_down(pt)
                 || self.theme_light_btn.on_mouse_down(pt)
                 || self.theme_toml_btn.on_mouse_down(pt)
-                || self.theme_browse_btn.on_mouse_down(pt)
                 || self.switch_autostart.on_mouse_down(pt)
-                || self.switch_dark_mode.on_mouse_down(pt)
-                || self.switch_split_bubble.on_mouse_down(pt)
                 || self.switch_edit_lock.on_mouse_down(pt)
                 || self.switch_hotkey_new.on_mouse_down(pt)
                 || self.switch_hotkey_toggle.on_mouse_down(pt)
                 || self.switch_update_auto.on_mouse_down(pt)
                 || self.notes_dir_browse_btn.on_mouse_down(pt)
                 || self.switch_mail_open_client.on_mouse_down(pt)
+                || self.mail_acc_add_btn.on_mouse_down(pt)
+                || self.mail_acc_test_btn.on_mouse_down(pt)
+                || self.mail_acc_next_btn.on_mouse_down(pt)
+                || self.mail_acc_back_btn.on_mouse_down(pt)
                 || self.mail_acc_save_btn.on_mouse_down(pt)
-                || self.mail_acc_new_btn.on_mouse_down(pt)
+                || self.mail_acc_cancel_btn.on_mouse_down(pt)
                 || self.mail_acc_delete_btn.on_mouse_down(pt)
-                || self.settings_apply_btn.on_mouse_down(pt)
                 || self.settings_check_update_btn.on_mouse_down(pt)
                 || self.settings_reset_btn.on_mouse_down(pt);
             if hit_ctrl {
@@ -2045,15 +2367,42 @@ impl IslandPanel {
         match self.tab_bar.active_tab {
             PanelTab::Notes => match self.notes_view {
                 NotesSubView::List => {
-                    let hit = self.notes_list.on_mouse_down(pt)
-                        || self.note_open_btn.on_mouse_down(pt)
-                        || self.note_edit_btn.on_mouse_down(pt)
-                        || self.note_new_btn.on_mouse_down(pt)
-                        || self.note_delete_btn.on_mouse_down(pt);
-                    if hit {
+                    if self.stream_scroll.on_mouse_down(pt) {
                         self.dragging_content = true;
                         let mut u = PanelUpdate::redraw();
                         u.needs_animation = self.is_animating();
+                        return (true, u);
+                    }
+                    if self.quick_capture_editor.on_mouse_down(
+                        hwnd,
+                        client_x_px,
+                        client_y_px,
+                        shift,
+                        dwrite,
+                        panel_offset_px,
+                        dpi_scale,
+                    ) {
+                        self.active_text = ActiveTextTarget::QuickCapture;
+                        self.dragging_content = true;
+                        let mut u = PanelUpdate::redraw();
+                        u.commands.push(PanelCommand::RequestWindowActivate);
+                        return (true, u);
+                    }
+                    if let Some(vis) = self.stream_line_at(pt) {
+                        // Single click on a saved line opens it in the editor on release.
+                        self.pressed_stream_line = Some(vis);
+                        self.dragging_content = true;
+                        return (true, PanelUpdate::redraw());
+                    }
+                    if self.notes_box_rect.contains(pt) {
+                        // The whole content frame is the writing surface: clicking any
+                        // blank part of it focuses the inline input at the stream end.
+                        self.pressed_stream_line = None;
+                        self.active_text = ActiveTextTarget::QuickCapture;
+                        self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                        self.dragging_content = true;
+                        let mut u = PanelUpdate::redraw();
+                        u.commands.push(PanelCommand::RequestWindowActivate);
                         return (true, u);
                     }
                 }
@@ -2143,14 +2492,7 @@ impl IslandPanel {
     ) -> PanelUpdate {
         let pt = self.client_px_to_panel_dip(client_x_px, client_y_px, panel_offset_px, dpi_scale);
         if self.tab_bar.settings_open {
-            if self.theme_file_input.on_mouse_double_click(
-                hwnd,
-                client_x_px,
-                client_y_px,
-                dwrite,
-                panel_offset_px,
-                dpi_scale,
-            ) || self.notes_dir_input.on_mouse_double_click(
+            if self.notes_dir_input.on_mouse_double_click(
                 hwnd,
                 client_x_px,
                 client_y_px,
@@ -2215,13 +2557,19 @@ impl IslandPanel {
         match self.tab_bar.active_tab {
             PanelTab::Notes => match self.notes_view {
                 NotesSubView::List => {
-                    if let Some(ListEvent::Activated(idx)) =
-                        self.notes_list.on_mouse_double_click(pt)
+                    if let Some(vis) = self.stream_line_at(pt)
+                        && let Some(&global_idx) = self.stream_indices.get(vis)
                     {
-                        self.open_note_for_edit(hwnd, idx, dwrite, panel_offset_px, dpi_scale);
+                        self.open_note_for_edit(
+                            hwnd,
+                            global_idx,
+                            dwrite,
+                            panel_offset_px,
+                            dpi_scale,
+                        );
                         let mut u = PanelUpdate::redraw();
                         u.commands.push(PanelCommand::RequestWindowActivate);
-                        u.log_event = Some(format!("NOTE_EDIT_OPEN idx={idx}"));
+                        u.log_event = Some(format!("NOTE_EDIT_OPEN idx={vis}"));
                         return u;
                     }
                 }
@@ -2283,14 +2631,35 @@ impl IslandPanel {
         let was_dragging = self.dragging_content;
         self.dragging_content = false;
         let pt = self.client_px_to_panel_dip(client_x_px, client_y_px, panel_offset_px, dpi_scale);
-        let mut update = PanelUpdate::default();
+        let skip_commit = match self.active_text {
+            ActiveTextTarget::NotesDirInput => self.notes_dir_input.rect.contains(pt),
+            ActiveTextTarget::HotkeyNewInput => self.hotkey_new_input.rect.contains(pt),
+            ActiveTextTarget::HotkeyToggleInput => self.hotkey_toggle_input.rect.contains(pt),
+            _ => false,
+        };
+        let mut update = if skip_commit {
+            PanelUpdate::default()
+        } else {
+            self.commit_pending_settings()
+        };
 
+        if self.quick_capture_editor.on_mouse_up() {
+            update.redraw = true;
+            return (true, update);
+        }
+        if self.category_input.on_mouse_up(pt) {
+            if self.category_edit_mode.is_some() {
+                self.active_text = ActiveTextTarget::CategoryInput;
+                self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+            }
+            update.redraw = true;
+            return (true, update);
+        }
         if self.note_editor.on_mouse_up() {
             update.redraw = true;
             return (true, update);
         }
-        if self.theme_file_input.on_mouse_up(pt)
-            || self.notes_dir_input.on_mouse_up(pt)
+        if self.notes_dir_input.on_mouse_up(pt)
             || self.hotkey_new_input.on_mouse_up(pt)
             || self.hotkey_toggle_input.on_mouse_up(pt)
             || self.email_input.on_mouse_up(pt)
@@ -2310,6 +2679,41 @@ impl IslandPanel {
             return (true, update);
         }
 
+        // Category right-click menu actions
+        if let Some(idx) = self.category_menu_open {
+            if self.category_menu_rename_rect.contains(pt) {
+                self.close_category_menu();
+                if idx > 0 {
+                    self.begin_rename_category(idx);
+                    self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                    update.redraw = true;
+                    update.commands.push(PanelCommand::RequestWindowActivate);
+                    update.log_event = Some(format!("CATEGORY_RENAME_START idx={idx}"));
+                } else {
+                    self.status_toast = Some("默认分类不可重命名".to_string());
+                    update.redraw = true;
+                }
+                return (true, update);
+            }
+            if self.category_menu_delete_rect.contains(pt) {
+                self.close_category_menu();
+                if idx > 0 {
+                    self.delete_category_by_index(idx, &mut update);
+                    update.redraw = true;
+                    return (true, update);
+                }
+                self.status_toast = Some("默认分类不可删除".to_string());
+                update.redraw = true;
+                return (true, update);
+            }
+            if self.category_menu_rect.contains(pt) {
+                return (true, update);
+            }
+            self.close_category_menu();
+            self.layout(self.width_dip, self.height_dip);
+            update.redraw = true;
+        }
+
         if let Some(action) = self.tab_bar.on_mouse_up(pt) {
             update.redraw = true;
             if self.notes_view == NotesSubView::Editor
@@ -2322,29 +2726,58 @@ impl IslandPanel {
                     self.focus_active_text(hwnd, false, dwrite, panel_offset_px, dpi_scale);
                     self.active_text = ActiveTextTarget::None;
                     if tab == PanelTab::Notes && self.notes_view == NotesSubView::Editor {
-                        self.notes_view = if self.notes.is_empty() {
-                            NotesSubView::List
-                        } else {
-                            NotesSubView::Reader
-                        };
+                        self.notes_view = NotesSubView::List;
+                        self.stream_scroll_to_end = true;
+                    }
+                    self.tab_bar.active_tab = tab;
+                    self.tab_bar.settings_open = false;
+                    self.tab_bar.settings_btn.active = false;
+                    if tab == PanelTab::Notes && self.notes_view == NotesSubView::List {
+                        self.active_text = ActiveTextTarget::QuickCapture;
+                        self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
                     }
                     self.status_toast = None;
                     update.log_event = Some(format!("TAB_SELECTED tab={}", tab.label()));
                 }
-                TabAction::NewNote => {
-                    self.start_new_note_inner(hwnd, dwrite, panel_offset_px, dpi_scale);
+                TabAction::SelectCategory(idx) => {
+                    self.focus_active_text(hwnd, false, dwrite, panel_offset_px, dpi_scale);
+                    self.tab_bar.set_active_category(idx);
+                    self.notes_view = NotesSubView::List;
+                    self.active_text = ActiveTextTarget::QuickCapture;
+                    self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                    self.status_toast = None;
+                    self.stream_scroll_to_end = true;
+                    self.refresh_notes_stream();
+                    self.layout(self.width_dip, self.height_dip);
+                    update.log_event = Some(format!(
+                        "CATEGORY_SELECTED idx={idx} name={}",
+                        self.tab_bar.active_category_name()
+                    ));
+                }
+                TabAction::CloseCategory(idx) => {
+                    if idx == 0 || idx >= self.tab_bar.categories.len() {
+                        self.status_toast = Some("默认分类不可删除".to_string());
+                        update.redraw = true;
+                    } else {
+                        self.delete_category_by_index(idx, &mut update);
+                        update.redraw = true;
+                    }
+                    return (true, update);
+                }
+                TabAction::AddCategory => {
+                    self.focus_active_text(hwnd, false, dwrite, panel_offset_px, dpi_scale);
+                    self.begin_add_category();
+                    self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                    self.layout(self.width_dip, self.height_dip);
                     update.commands.push(PanelCommand::RequestWindowActivate);
-                    update.log_event = Some("NEW_NOTE_STARTED".to_string());
+                    update.log_event = Some("CATEGORY_ADD_STARTED".to_string());
                 }
                 TabAction::ToggleSettings => {
                     self.focus_active_text(hwnd, false, dwrite, panel_offset_px, dpi_scale);
                     self.active_text = ActiveTextTarget::None;
                     if self.notes_view == NotesSubView::Editor {
-                        self.notes_view = if self.notes.is_empty() {
-                            NotesSubView::List
-                        } else {
-                            NotesSubView::Reader
-                        };
+                        self.notes_view = NotesSubView::List;
+                        self.stream_scroll_to_end = true;
                     }
                     self.layout_settings_children();
                     update.log_event = Some(format!(
@@ -2384,8 +2817,8 @@ impl IslandPanel {
                 return (true, update);
             }
             if self.theme_dark_btn.on_mouse_up(pt) {
-                self.switch_dark_mode.set_checked(true);
-                self.theme_file_input.set_text("");
+                self.current_theme_file = None;
+                self.status_toast = Some("已切换为深色主题并自动保存".to_string());
                 update.redraw = true;
                 update.needs_animation = true;
                 update
@@ -2395,8 +2828,8 @@ impl IslandPanel {
                 return (true, update);
             }
             if self.theme_light_btn.on_mouse_up(pt) {
-                self.switch_dark_mode.set_checked(false);
-                self.theme_file_input.set_text("");
+                self.current_theme_file = None;
+                self.status_toast = Some("已切换为浅色主题并自动保存".to_string());
                 update.redraw = true;
                 update.needs_animation = true;
                 update
@@ -2407,23 +2840,8 @@ impl IslandPanel {
             }
             if self.theme_toml_btn.on_mouse_up(pt) {
                 update.redraw = true;
-                let raw_theme = self.theme_file_input.text().trim();
-                if raw_theme.is_empty() {
-                    update.commands.push(PanelCommand::ReloadThemeFile);
-                    update.log_event = Some("THEME_RELOAD_TOML".to_string());
-                } else {
-                    update
-                        .commands
-                        .push(PanelCommand::ImportThemeFile(Some(PathBuf::from(
-                            raw_theme,
-                        ))));
-                    update.log_event = Some(format!("THEME_IMPORT_TOML path={raw_theme:?}"));
-                }
-                return (true, update);
-            }
-            if self.theme_browse_btn.on_mouse_up(pt) {
-                update.redraw = true;
                 update.commands.push(PanelCommand::BrowseThemeFile);
+                self.status_toast = Some("正在打开主题文件导入对话框".to_string());
                 update.log_event = Some("THEME_BROWSE_FILE".to_string());
                 return (true, update);
             }
@@ -2434,42 +2852,22 @@ impl IslandPanel {
                 return (true, update);
             }
             if let Some(checked) = self.switch_autostart.on_mouse_up(pt) {
+                self.status_toast = Some(if checked {
+                    "已开启「开机自动启动」并自动保存".to_string()
+                } else {
+                    "已关闭「开机自动启动」并自动保存".to_string()
+                });
                 update.redraw = true;
                 update.needs_animation = true;
                 update.commands.push(PanelCommand::SetAutoStart(checked));
                 update.log_event = Some(format!("SWITCH_AUTOSTART checked={checked}"));
                 return (true, update);
             }
-            if let Some(checked) = self.switch_dark_mode.on_mouse_up(pt) {
-                let mode = if checked {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
-                self.theme_file_input.set_text("");
-                update.redraw = true;
-                update.needs_animation = true;
-                update.commands.push(PanelCommand::SwitchThemeMode(mode));
-                update.log_event = Some(format!("SWITCH_DARK_MODE checked={checked}"));
-                return (true, update);
-            }
-            if let Some(checked) = self.switch_split_bubble.on_mouse_up(pt) {
-                self.status_toast = Some(if checked {
-                    "已开启多活动分裂气泡（收起后可见）".to_string()
-                } else {
-                    "已关闭多活动分裂气泡".to_string()
-                });
-                update.redraw = true;
-                update.needs_animation = true;
-                update.commands.push(PanelCommand::SetSplitBubble(checked));
-                update.log_event = Some(format!("SWITCH_SPLIT_BUBBLE checked={checked}"));
-                return (true, update);
-            }
             if let Some(checked) = self.switch_edit_lock.on_mouse_up(pt) {
                 self.status_toast = Some(if checked {
-                    "已开启编辑时锁定展开".to_string()
+                    "已开启「编辑时锁定展开」并自动保存".to_string()
                 } else {
-                    "已关闭编辑锁定".to_string()
+                    "已关闭「编辑时锁定展开」并自动保存".to_string()
                 });
                 update.redraw = true;
                 update.needs_animation = true;
@@ -2479,9 +2877,9 @@ impl IslandPanel {
             }
             if let Some(checked) = self.switch_update_auto.on_mouse_up(pt) {
                 self.status_toast = Some(if checked {
-                    "已开启每日静默更新检查".to_string()
+                    "已开启「每日静默检查更新」并自动保存".to_string()
                 } else {
-                    "已关闭每日自动更新检查（仍可手动检查）".to_string()
+                    "已关闭「每日静默检查更新」并自动保存".to_string()
                 });
                 update.redraw = true;
                 update.needs_animation = true;
@@ -2495,6 +2893,13 @@ impl IslandPanel {
                 update.redraw = true;
                 update.needs_animation = true;
                 if let Some(hk) = self.build_hotkey_settings_from_ui() {
+                    self.last_hotkey_new_applied = self.hotkey_new_input.text().to_string();
+                    self.last_hotkey_toggle_applied = self.hotkey_toggle_input.text().to_string();
+                    self.status_toast = Some(if checked {
+                        "已开启「快速新建便签」快捷键并自动保存".to_string()
+                    } else {
+                        "已关闭「快速新建便签」快捷键并自动保存".to_string()
+                    });
                     update.commands.push(PanelCommand::UpdateHotkeys(hk));
                     update.log_event = Some(format!("SWITCH_HOTKEY_NEW checked={checked}"));
                 } else {
@@ -2508,6 +2913,13 @@ impl IslandPanel {
                 update.redraw = true;
                 update.needs_animation = true;
                 if let Some(hk) = self.build_hotkey_settings_from_ui() {
+                    self.last_hotkey_new_applied = self.hotkey_new_input.text().to_string();
+                    self.last_hotkey_toggle_applied = self.hotkey_toggle_input.text().to_string();
+                    self.status_toast = Some(if checked {
+                        "已开启「展开/收起岛」快捷键并自动保存".to_string()
+                    } else {
+                        "已关闭「展开/收起岛」快捷键并自动保存".to_string()
+                    });
                     update.commands.push(PanelCommand::UpdateHotkeys(hk));
                     update.log_event = Some(format!("SWITCH_HOTKEY_TOGGLE checked={checked}"));
                 } else {
@@ -2518,14 +2930,29 @@ impl IslandPanel {
                 return (true, update);
             }
             if let Some(checked) = self.switch_mail_open_client.on_mouse_up(pt) {
-                self.status_toast = Some(if checked {
-                    "邮件打开偏好：系统默认客户端 (mailto:)".to_string()
+                let pref = if checked {
+                    MailOpenPreference::Client
                 } else {
-                    "邮件打开偏好：浏览器网页版邮箱".to_string()
-                });
+                    MailOpenPreference::Webmail
+                };
+                if let Some(id) = self.editing_account_id.clone() {
+                    update.commands.push(PanelCommand::SetMailOpenPreference {
+                        account_id: id.clone(),
+                        use_client: checked,
+                    });
+                    self.status_toast = Some("已更新邮箱打开方式并自动保存".to_string());
+                    update.log_event = Some(format!(
+                        "SWITCH_MAIL_OPEN_CLIENT checked={checked} account={id} pref={}",
+                        pref.as_str()
+                    ));
+                } else {
+                    self.status_toast = Some("已选择邮箱打开方式（随账号保存）".to_string());
+                    update.log_event = Some(format!(
+                        "SWITCH_MAIL_OPEN_CLIENT checked={checked} form_only"
+                    ));
+                }
                 update.redraw = true;
                 update.needs_animation = true;
-                update.log_event = Some(format!("SWITCH_MAIL_OPEN_CLIENT checked={checked}"));
                 return (true, update);
             }
             if let Some((clicked_id, _)) = self
@@ -2535,85 +2962,185 @@ impl IslandPanel {
                 .cloned()
             {
                 self.load_mail_account_into_form(&clicked_id);
+                self.mail_form_open = true;
+                self.mail_form_step = 2;
+                self.mail_email_error = None;
+                self.mail_password_error = None;
+                self.mail_form_feedback = None;
+                self.scroll_mail_form_into_view();
                 self.status_toast = Some(format!("正在编辑账号 {clicked_id}"));
                 update.redraw = true;
                 update.log_event = Some(format!("MAIL_ACCOUNT_SELECTED id={clicked_id}"));
                 return (true, update);
             }
+            if self.mail_acc_add_btn.on_mouse_up(pt) {
+                self.reset_mail_account_form();
+                self.mail_form_open = true;
+                self.mail_form_step = 1;
+                self.mail_email_error = None;
+                self.mail_password_error = None;
+                self.mail_form_feedback = None;
+                self.active_text = ActiveTextTarget::EmailInput;
+                self.scroll_mail_form_into_view();
+                self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                self.status_toast = Some("填写邮箱地址后下一步配置授权码".to_string());
+                update.redraw = true;
+                update.commands.push(PanelCommand::RequestWindowActivate);
+                update.log_event = Some("MAIL_ACCOUNT_FORM_OPEN".to_string());
+                return (true, update);
+            }
+            if self.mail_acc_back_btn.on_mouse_up(pt) {
+                self.mail_form_step = 1;
+                self.mail_password_error = None;
+                self.mail_form_feedback = None;
+                self.scroll_mail_form_into_view();
+                update.redraw = true;
+                update.log_event = Some("MAIL_ACCOUNT_FORM_BACK".to_string());
+                return (true, update);
+            }
+            if self.mail_acc_cancel_btn.on_mouse_up(pt) {
+                self.mail_form_open = false;
+                self.mail_form_step = 1;
+                self.reset_mail_account_form();
+                self.mail_email_error = None;
+                self.mail_password_error = None;
+                self.mail_form_feedback = None;
+                self.layout_settings_children();
+                update.redraw = true;
+                update.log_event = Some("MAIL_ACCOUNT_FORM_CANCEL".to_string());
+                return (true, update);
+            }
+            if self.mail_acc_next_btn.on_mouse_up(pt) {
+                match self.validate_mail_form_step1() {
+                    Ok((host, port, webmail)) => {
+                        self.mail_email_error = None;
+                        if self.imap_host_input.text().trim().is_empty() {
+                            self.imap_host_input.set_text(&host);
+                        }
+                        if self.imap_port_input.text().trim().is_empty() {
+                            self.imap_port_input.set_text(&port.to_string());
+                        }
+                        if self.webmail_url_input.text().trim().is_empty() && !webmail.is_empty() {
+                            self.webmail_url_input.set_text(&webmail);
+                        }
+                        self.mail_form_step = 2;
+                        self.mail_password_error = None;
+                        self.mail_form_feedback = None;
+                        self.active_text = ActiveTextTarget::PasswordInput;
+                        self.scroll_mail_form_into_view();
+                        self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                        self.status_toast = Some("请填写 IMAP 授权码（非登录密码）".to_string());
+                        update.redraw = true;
+                        update.commands.push(PanelCommand::RequestWindowActivate);
+                        update.log_event = Some("MAIL_ACCOUNT_FORM_NEXT".to_string());
+                    }
+                    Err(err) => {
+                        self.mail_email_error = Some(err.clone());
+                        self.status_toast = Some(err);
+                        self.layout_settings_children();
+                        update.redraw = true;
+                    }
+                }
+                return (true, update);
+            }
+            if self.mail_acc_test_btn.on_mouse_up(pt) {
+                self.mail_email_error = None;
+                self.mail_password_error = None;
+                match self.build_mail_account_from_form() {
+                    Ok((config, _auth_code)) => {
+                        let status = self.mail_statuses.get(&config.id).cloned();
+                        let (ok, msg) = match status {
+                            Some(MailAccountStatus::Connected) => (
+                                true,
+                                "连接成功：IMAP IDLE 可用，可接收验证码提醒".to_string(),
+                            ),
+                            Some(MailAccountStatus::AuthFailed { .. })
+                            | Some(MailAccountStatus::MissingCredential) => (
+                                false,
+                                "连接失败：请检查授权码是否正确（需客户端授权码）".to_string(),
+                            ),
+                            _ => (true, "字段校验通过 · 保存后立即连接 IMAP IDLE".to_string()),
+                        };
+                        self.mail_form_feedback = Some((ok, msg.clone()));
+                        if !ok {
+                            self.mail_password_error = Some(msg.clone());
+                        }
+                        self.status_toast = Some(msg.clone());
+                        self.layout_settings_children();
+                        update.redraw = true;
+                        update.log_event =
+                            Some(format!("MAIL_ACCOUNT_FORM_TEST ok={ok} id={}", config.id));
+                    }
+                    Err(err) => {
+                        self.apply_mail_form_error(&err);
+                        self.mail_form_feedback = Some((false, err.clone()));
+                        self.status_toast = Some(err.clone());
+                        self.layout_settings_children();
+                        if self.mail_email_error.is_some() {
+                            self.active_text = ActiveTextTarget::EmailInput;
+                        } else {
+                            self.active_text = ActiveTextTarget::PasswordInput;
+                        }
+                        self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                        update.redraw = true;
+                        update.log_event =
+                            Some(format!("MAIL_ACCOUNT_FORM_TEST_INVALID msg={err}"));
+                    }
+                }
+                return (true, update);
+            }
             if self.mail_acc_save_btn.on_mouse_up(pt) {
+                self.mail_email_error = None;
+                self.mail_password_error = None;
                 match self.build_mail_account_from_form() {
                     Ok((config, auth_code)) => {
                         let email_disp = config.email.clone();
                         let id_disp = config.id.clone();
                         self.editing_account_id = Some(config.id.clone());
                         self.mail_acc_delete_btn.disabled = false;
-                        // Clear auth code from UI input after submitting to Credential Manager
                         self.password_input.set_text("");
-                        self.status_toast =
-                            Some(format!("已保存邮箱账号 {email_disp}（授权码加密存储）"));
+                        self.mail_form_open = false;
+                        self.mail_form_step = 1;
+                        self.mail_form_feedback = None;
+                        self.layout_settings_children();
+                        self.status_toast = Some(format!("已保存邮箱账号 {email_disp} 并自动保存"));
                         update
                             .commands
                             .push(PanelCommand::SaveMailAccount { config, auth_code });
                         update.redraw = true;
                         update.log_event = Some(format!("MAIL_ACCOUNT_SAVE id={id_disp}"));
                     }
-                    Err(msg) => {
-                        self.status_toast = Some(msg);
+                    Err(err) => {
+                        self.apply_mail_form_error(&err);
+                        self.mail_form_feedback = Some((false, err.clone()));
+                        self.status_toast = Some(err.clone());
+                        self.layout_settings_children();
+                        if self.mail_email_error.is_some() {
+                            self.active_text = ActiveTextTarget::EmailInput;
+                        } else {
+                            self.active_text = ActiveTextTarget::PasswordInput;
+                        }
+                        self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
                         update.redraw = true;
+                        update.log_event = Some(format!("MAIL_ACCOUNT_SAVE_INVALID msg={err}"));
                     }
                 }
                 return (true, update);
             }
-            if self.mail_acc_new_btn.on_mouse_up(pt) {
-                self.reset_mail_account_form();
-                self.status_toast = Some("已清空表单，可新增邮箱账号".to_string());
-                update.redraw = true;
-                update.log_event = Some("MAIL_ACCOUNT_NEW_FORM".to_string());
-                return (true, update);
-            }
             if self.mail_acc_delete_btn.on_mouse_up(pt) {
                 if let Some(id) = self.editing_account_id.take() {
+                    self.mail_form_open = false;
+                    self.mail_form_step = 1;
                     self.reset_mail_account_form();
-                    self.status_toast = Some(format!("已删除邮箱账号 {id} 及其凭据"));
+                    self.mail_form_feedback = None;
+                    self.layout_settings_children();
+                    self.status_toast = Some(format!("已删除邮箱账号 {id} 并自动保存"));
                     update.commands.push(PanelCommand::DeleteMailAccount {
                         account_id: id.clone(),
                     });
                     update.redraw = true;
                     update.log_event = Some(format!("MAIL_ACCOUNT_DELETE id={id}"));
                 }
-                return (true, update);
-            }
-            if self.settings_apply_btn.on_mouse_up(pt) {
-                let raw_dir = self.notes_dir_input.text().trim();
-                let next_dir = if raw_dir.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(raw_dir))
-                };
-                update.commands.push(PanelCommand::UpdateNotesDir(next_dir));
-                let raw_theme = self.theme_file_input.text().trim();
-                if !raw_theme.is_empty() {
-                    update
-                        .commands
-                        .push(PanelCommand::ImportThemeFile(Some(PathBuf::from(
-                            raw_theme,
-                        ))));
-                }
-                if let Some(hk) = self.build_hotkey_settings_from_ui() {
-                    update.commands.push(PanelCommand::UpdateHotkeys(hk));
-                    self.status_toast = Some("已保存并应用全部设置".to_string());
-                } else {
-                    self.status_toast =
-                        Some("目录已更新，但快捷键格式无效（示例：Ctrl+Alt+N）".to_string());
-                }
-                update.redraw = true;
-                update.log_event = Some(format!(
-                    "SETTINGS_APPLIED dir={:?} theme={:?} hk_new={} hk_toggle={}",
-                    raw_dir,
-                    raw_theme,
-                    self.switch_hotkey_new.checked,
-                    self.switch_hotkey_toggle.checked
-                ));
                 return (true, update);
             }
             if self.settings_check_update_btn.on_mouse_up(pt) {
@@ -2624,17 +3151,28 @@ impl IslandPanel {
                 return (true, update);
             }
             if self.settings_reset_btn.on_mouse_up(pt) {
-                self.theme_file_input.set_text("");
+                update.commands.clear();
+                self.current_theme_file = None;
                 self.notes_dir_input.set_text("");
+                self.last_notes_dir_applied.clear();
                 self.switch_autostart.set_checked(false);
                 self.switch_hotkey_new.set_checked(false);
                 self.switch_hotkey_toggle.set_checked(false);
                 self.switch_update_auto.set_checked(true);
                 self.hotkey_new_input
                     .set_text(HotkeySettings::DEFAULT_QUICK_NEW_NOTE_COMBO);
+                self.last_hotkey_new_applied =
+                    HotkeySettings::DEFAULT_QUICK_NEW_NOTE_COMBO.to_string();
                 self.hotkey_toggle_input
                     .set_text(HotkeySettings::DEFAULT_TOGGLE_ISLAND_COMBO);
+                self.last_hotkey_toggle_applied =
+                    HotkeySettings::DEFAULT_TOGGLE_ISLAND_COMBO.to_string();
+                self.mail_form_open = false;
+                self.mail_form_step = 1;
                 self.reset_mail_account_form();
+                self.mail_email_error = None;
+                self.mail_password_error = None;
+                self.mail_form_feedback = None;
                 self.switch_edit_lock.set_checked(true);
                 update.commands.push(PanelCommand::SetAutoStart(false));
                 update.commands.push(PanelCommand::SetEditLock(true));
@@ -2646,94 +3184,54 @@ impl IslandPanel {
                     .commands
                     .push(PanelCommand::UpdateHotkeys(HotkeySettings::default()));
                 update.commands.push(PanelCommand::UpdateNotesDir(None));
-                self.status_toast = Some("已重置默认设置（快捷键默认不绑定）".to_string());
+                self.status_toast = Some("已重置默认设置并自动保存".to_string());
+                self.layout_settings_children();
                 update.redraw = true;
                 update.needs_animation = true;
                 update.log_event = Some("SETTINGS_RESET".to_string());
                 return (true, update);
             }
-            return (was_dragging, PanelUpdate::redraw());
+            return (was_dragging, update);
         }
 
         match self.tab_bar.active_tab {
             PanelTab::Notes => match self.notes_view {
                 NotesSubView::List => {
-                    if let Some(ev) = self.notes_list.on_mouse_up(pt) {
+                    if self.stream_scroll.on_mouse_up() {
                         update.redraw = true;
-                        match ev {
-                            ListEvent::Selected(idx) => {
-                                if let Some(note_id) = self.notes.get(idx).map(|n| n.id.clone()) {
-                                    self.active_note_id = Some(note_id.clone());
-                                    self.notes_view = NotesSubView::Reader;
-                                    self.sync_reader_source(true);
-                                    self.sync_note_buttons();
-                                    self.status_toast = None;
-                                    update.log_event =
-                                        Some(format!("NOTE_READER_OPEN idx={idx} id={note_id}"));
-                                }
-                            }
-                            ListEvent::ActionClicked(idx) | ListEvent::Activated(idx) => {
-                                self.open_note_for_edit(
-                                    hwnd,
-                                    idx,
-                                    dwrite,
-                                    panel_offset_px,
-                                    dpi_scale,
-                                );
-                                update.commands.push(PanelCommand::RequestWindowActivate);
-                                update.log_event = Some(format!("NOTE_EDIT_OPEN idx={idx}"));
-                            }
-                        }
                         return (true, update);
                     }
-                    if self.note_open_btn.on_mouse_up(pt) {
-                        let idx = self.notes_list.selected.unwrap_or(0);
-                        if let Some(note) = self.notes.get(idx) {
-                            self.active_note_id = Some(note.id.clone());
-                            self.notes_view = NotesSubView::Reader;
-                            self.sync_reader_source(true);
-                            self.sync_note_buttons();
-                            update.redraw = true;
-                            update.log_event = Some(format!("NOTE_OPEN_BTN idx={idx}"));
-                        }
-                        return (true, update);
-                    }
-                    if self.note_edit_btn.on_mouse_up(pt) {
-                        let idx = self.notes_list.selected.unwrap_or(0);
-                        if !self.notes.is_empty() {
-                            self.open_note_for_edit(hwnd, idx, dwrite, panel_offset_px, dpi_scale);
-                            update.redraw = true;
+                    if let Some(vis) = self.pressed_stream_line.take() {
+                        if self.stream_line_at(pt) == Some(vis)
+                            && let Some(&global_idx) = self.stream_indices.get(vis)
+                        {
+                            self.open_note_for_edit(
+                                hwnd,
+                                global_idx,
+                                dwrite,
+                                panel_offset_px,
+                                dpi_scale,
+                            );
                             update.commands.push(PanelCommand::RequestWindowActivate);
-                            update.log_event = Some(format!("NOTE_EDIT_BTN idx={idx}"));
+                            update.log_event = Some(format!("NOTE_EDIT_OPEN idx={vis}"));
                         }
                         return (true, update);
                     }
-                    if self.note_new_btn.on_mouse_up(pt) {
-                        self.start_new_note_inner(hwnd, dwrite, panel_offset_px, dpi_scale);
+                    if self.notes_box_rect.contains(pt) {
+                        self.active_text = ActiveTextTarget::QuickCapture;
+                        self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
                         update.redraw = true;
                         update.commands.push(PanelCommand::RequestWindowActivate);
-                        update.log_event = Some("NOTE_NEW_BTN".to_string());
-                        return (true, update);
-                    }
-                    if self.note_delete_btn.on_mouse_up(pt) {
-                        let idx = self.notes_list.selected.unwrap_or(0);
-                        if let Some(note) = self.notes.get(idx) {
-                            let id = note.id.clone();
-                            let title = note.title();
-                            update.commands.push(PanelCommand::DeleteNote {
-                                note_id: id.clone(),
-                            });
-                            self.status_toast = Some(format!("已归档「{title}」至 已删除.md"));
-                            update.redraw = true;
-                            update.log_event = Some(format!("NOTE_DELETE id={id}"));
-                        }
                         return (true, update);
                     }
                 }
                 NotesSubView::Reader => {
                     if self.reader_list_btn.on_mouse_up(pt) {
                         self.notes_view = NotesSubView::List;
+                        self.active_text = ActiveTextTarget::QuickCapture;
+                        self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
                         self.sync_note_buttons();
+                        self.layout(self.width_dip, self.height_dip);
                         update.redraw = true;
                         update.log_event = Some("NOTE_VIEW_LIST".to_string());
                         return (true, update);
@@ -2775,7 +3273,7 @@ impl IslandPanel {
                                     note.body = updated_body;
                                     self.markdown_view.set_source(&note.body, false);
                                     let stats = note.task_stats();
-                                    self.refresh_notes_list(unix_now());
+                                    self.refresh_notes_stream();
                                     self.status_toast = Some(format!(
                                         "已完成 {}/{} 项 · 已实时落盘",
                                         stats.completed, stats.total
@@ -2817,16 +3315,14 @@ impl IslandPanel {
                             dpi_scale,
                         );
                         self.active_text = ActiveTextTarget::None;
-                        self.notes_view = if self.notes.is_empty() {
-                            NotesSubView::List
-                        } else {
-                            NotesSubView::Reader
-                        };
+                        self.notes_view = NotesSubView::List;
+                        self.stream_scroll_to_end = true;
                         self.sync_reader_source(false);
                         self.sync_note_buttons();
+                        self.layout(self.width_dip, self.height_dip);
                         update.redraw = true;
                         if update.log_event.is_none() {
-                            update.log_event = Some("NOTE_BACK_TO_READER".to_string());
+                            update.log_event = Some("NOTE_BACK_TO_LIST".to_string());
                         }
                         return (true, update);
                     }
@@ -2843,13 +3339,11 @@ impl IslandPanel {
                             dpi_scale,
                         );
                         self.active_text = ActiveTextTarget::None;
-                        self.notes_view = if self.notes.is_empty() {
-                            NotesSubView::List
-                        } else {
-                            NotesSubView::Reader
-                        };
+                        self.notes_view = NotesSubView::List;
+                        self.stream_scroll_to_end = true;
                         self.sync_reader_source(false);
                         self.sync_note_buttons();
+                        self.layout(self.width_dip, self.height_dip);
                         update.redraw = true;
                         return (true, update);
                     }
@@ -2981,6 +3475,53 @@ impl IslandPanel {
         (was_dragging, update)
     }
 
+    /// Handle right-click inside the expanded panel. Returns `(consumed, update)`.
+    /// Right-clicking a category tab opens its small rename/delete menu.
+    pub fn on_right_click(
+        &mut self,
+        client_x_px: i32,
+        client_y_px: i32,
+        panel_offset_px: (f32, f32),
+        dpi_scale: f32,
+    ) -> (bool, PanelUpdate) {
+        let pt = self.client_px_to_panel_dip(client_x_px, client_y_px, panel_offset_px, dpi_scale);
+        if self.tab_bar.settings_open {
+            return (false, PanelUpdate::default());
+        }
+        if let Some(idx) = self.tab_bar.category_at(pt) {
+            self.category_menu_open = Some(idx);
+            self.layout_category_controls();
+            let mut u = PanelUpdate::redraw();
+            u.log_event = Some(format!("CATEGORY_MENU_OPEN idx={idx}"));
+            return (true, u);
+        }
+        if self.category_menu_open.is_some() {
+            self.close_category_menu();
+            self.layout(self.width_dip, self.height_dip);
+            return (true, PanelUpdate::redraw());
+        }
+        if !self.tab_bar.settings_open
+            && self.tab_bar.active_tab == PanelTab::Notes
+            && self.notes_view == NotesSubView::List
+            && let Some(vis) = self.stream_line_at(pt)
+            && let Some(&global_idx) = self.stream_indices.get(vis)
+            && let Some(note_id) = self.notes.get(global_idx).map(|n| n.id.clone())
+        {
+            self.blur_all_text_inputs(HWND::default(), None, (0.0, 0.0), 1.0);
+            self.active_note_id = Some(note_id.clone());
+            self.notes_view = NotesSubView::Reader;
+            self.active_text = ActiveTextTarget::None;
+            self.sync_reader_source(true);
+            self.sync_note_buttons();
+            self.status_toast = None;
+            self.layout(self.width_dip, self.height_dip);
+            let mut u = PanelUpdate::redraw();
+            u.log_event = Some(format!("NOTE_READER_OPEN idx={vis} id={note_id}"));
+            return (true, u);
+        }
+        (false, PanelUpdate::default())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn on_mouse_wheel(
         &mut self,
@@ -2994,6 +3535,14 @@ impl IslandPanel {
     ) -> PanelUpdate {
         let pt = self.client_px_to_panel_dip(client_x_px, client_y_px, panel_offset_px, dpi_scale);
         let mut update = PanelUpdate::default();
+        if self.tab_bar.tabs_area().contains(pt) && self.tab_bar.on_wheel(delta) {
+            update.redraw = true;
+            update.log_event = Some(format!(
+                "SCROLL categories offset={:.1}",
+                self.tab_bar.active_category
+            ));
+            return update;
+        }
 
         if self.tab_bar.settings_open {
             if self.settings_scroll.viewport.contains(pt) && self.settings_scroll.on_wheel(delta) {
@@ -3012,13 +3561,16 @@ impl IslandPanel {
         match self.tab_bar.active_tab {
             PanelTab::Notes => match self.notes_view {
                 NotesSubView::List => {
-                    if self.notes_list.on_wheel(pt, delta) {
+                    if self.stream_scroll.viewport.contains(pt)
+                        && self.stream_scroll.on_wheel(delta)
+                    {
+                        self.sync_stream_geometry();
                         update.redraw = true;
                         update.needs_animation = self.is_animating();
                         update.log_event = Some(format!(
-                            "SCROLL notes_list y={:.1} target={:.1}",
-                            self.notes_list.scroll.scroll_y(),
-                            self.notes_list.scroll.target_scroll_y()
+                            "SCROLL notes_stream y={:.1} target={:.1}",
+                            self.stream_scroll.scroll_y(),
+                            self.stream_scroll.target_scroll_y()
                         ));
                     }
                 }
@@ -3079,7 +3631,72 @@ impl IslandPanel {
         panel_offset_px: (f32, f32),
         dpi_scale: f32,
     ) -> bool {
+        const VK_RETURN_U16: u16 = 0x0D;
+        const VK_S_U16: u16 = 0x53;
+        if self.category_input.is_focused() && self.category_edit_mode.is_some() {
+            if self.category_input.is_composing() {
+                return false;
+            }
+            if vk == VK_RETURN_U16 && !mods.ctrl && !mods.alt {
+                let mut u = PanelUpdate::redraw();
+                self.commit_category_editor(&mut u);
+                if !self.tab_bar.settings_open
+                    && self.tab_bar.active_tab == PanelTab::Notes
+                    && self.notes_view == NotesSubView::List
+                {
+                    self.active_text = ActiveTextTarget::QuickCapture;
+                    self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                } else {
+                    self.focus_active_text(hwnd, false, dwrite, panel_offset_px, dpi_scale);
+                }
+                self.pending_update = u;
+                return true;
+            }
+            return self.category_input.on_key_down(
+                hwnd,
+                vk,
+                mods,
+                dwrite,
+                panel_offset_px,
+                dpi_scale,
+            );
+        }
+        if self.quick_capture_editor.is_focused() {
+            if self.quick_capture_editor.is_composing() {
+                return false;
+            }
+            if vk == VK_RETURN_U16 && !mods.shift && !mods.ctrl && !mods.alt {
+                let mut u = PanelUpdate::default();
+                self.submit_quick_capture(&mut u, dwrite);
+                self.pending_update = u;
+                return true;
+            }
+            let handled = self.quick_capture_editor.on_key_down(
+                hwnd,
+                vk,
+                mods,
+                dwrite,
+                panel_offset_px,
+                dpi_scale,
+            );
+            if handled {
+                self.stream_layout_dirty = true;
+                self.stream_scroll_to_end = true;
+            }
+            return handled;
+        }
         if self.note_editor.is_focused() {
+            if self.note_editor.is_composing() {
+                return false;
+            }
+            if mods.ctrl && !mods.alt && vk == VK_S_U16 {
+                let mut u = PanelUpdate::default();
+                if let Some(cmd) = self.save_editor_in_place(&mut u) {
+                    u.commands.push(cmd);
+                }
+                self.pending_update = u;
+                return true;
+            }
             return self.note_editor.on_key_down(
                 hwnd,
                 vk,
@@ -3089,17 +3706,12 @@ impl IslandPanel {
                 dpi_scale,
             );
         }
-        if self.theme_file_input.is_focused() {
-            return self.theme_file_input.on_key_down(
-                hwnd,
-                vk,
-                mods,
-                dwrite,
-                panel_offset_px,
-                dpi_scale,
-            );
-        }
         if self.notes_dir_input.is_focused() {
+            if vk == VK_RETURN_U16 && !self.notes_dir_input.is_composing() {
+                let u = self.commit_pending_settings();
+                self.pending_update = u;
+                return true;
+            }
             return self.notes_dir_input.on_key_down(
                 hwnd,
                 vk,
@@ -3110,6 +3722,11 @@ impl IslandPanel {
             );
         }
         if self.hotkey_new_input.is_focused() {
+            if vk == VK_RETURN_U16 && !self.hotkey_new_input.is_composing() {
+                let u = self.commit_pending_settings();
+                self.pending_update = u;
+                return true;
+            }
             return self.hotkey_new_input.on_key_down(
                 hwnd,
                 vk,
@@ -3120,6 +3737,11 @@ impl IslandPanel {
             );
         }
         if self.hotkey_toggle_input.is_focused() {
+            if vk == VK_RETURN_U16 && !self.hotkey_toggle_input.is_composing() {
+                let u = self.commit_pending_settings();
+                self.pending_update = u;
+                return true;
+            }
             return self.hotkey_toggle_input.on_key_down(
                 hwnd,
                 vk,
@@ -3130,6 +3752,32 @@ impl IslandPanel {
             );
         }
         if self.email_input.is_focused() {
+            if vk == VK_RETURN_U16 && !self.email_input.is_composing() && self.mail_form_open {
+                if let Ok((host, port, webmail)) = self.validate_mail_form_step1() {
+                    self.mail_email_error = None;
+                    if self.imap_host_input.text().trim().is_empty() {
+                        self.imap_host_input.set_text(&host);
+                    }
+                    if self.imap_port_input.text().trim().is_empty() {
+                        self.imap_port_input.set_text(&port.to_string());
+                    }
+                    if self.webmail_url_input.text().trim().is_empty() && !webmail.is_empty() {
+                        self.webmail_url_input.set_text(&webmail);
+                    }
+                    self.mail_form_step = 2;
+                    self.mail_password_error = None;
+                    self.mail_form_feedback = None;
+                    self.active_text = ActiveTextTarget::PasswordInput;
+                    self.layout_settings_children();
+                    self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+                    self.pending_update = PanelUpdate::redraw();
+                    return true;
+                } else if let Err(err) = self.validate_mail_form_step1() {
+                    self.mail_email_error = Some(err);
+                    self.pending_update = PanelUpdate::redraw();
+                    return true;
+                }
+            }
             return self.email_input.on_key_down(
                 hwnd,
                 vk,
@@ -3195,8 +3843,22 @@ impl IslandPanel {
                 .note_editor
                 .on_char(hwnd, code_unit, dwrite, panel_offset_px, dpi_scale);
         }
-        if self.theme_file_input.is_focused() {
-            return self.theme_file_input.on_char(
+        if self.quick_capture_editor.is_focused() {
+            let handled = self.quick_capture_editor.on_char(
+                hwnd,
+                code_unit,
+                dwrite,
+                panel_offset_px,
+                dpi_scale,
+            );
+            if handled {
+                self.stream_layout_dirty = true;
+                self.stream_scroll_to_end = true;
+            }
+            return handled;
+        }
+        if self.category_input.is_focused() {
+            return self.category_input.on_char(
                 hwnd,
                 code_unit,
                 dwrite,
@@ -3290,8 +3952,20 @@ impl IslandPanel {
                 dpi_scale,
             );
         }
-        if self.theme_file_input.is_focused() {
-            return self.theme_file_input.on_ime_start_composition(
+        if self.quick_capture_editor.is_focused() {
+            let handled = self.quick_capture_editor.on_ime_start_composition(
+                hwnd,
+                dwrite,
+                panel_offset_px,
+                dpi_scale,
+            );
+            if handled {
+                self.stream_layout_dirty = true;
+            }
+            return handled;
+        }
+        if self.category_input.is_focused() && self.category_edit_mode.is_some() {
+            return self.category_input.on_ime_start_composition(
                 hwnd,
                 dwrite,
                 panel_offset_px,
@@ -3382,8 +4056,22 @@ impl IslandPanel {
                 dpi_scale,
             );
         }
-        if self.theme_file_input.is_focused() {
-            return self.theme_file_input.on_ime_composition(
+        if self.quick_capture_editor.is_focused() {
+            let handled = self.quick_capture_editor.on_ime_composition(
+                hwnd,
+                lparam,
+                dwrite,
+                panel_offset_px,
+                dpi_scale,
+            );
+            if handled {
+                self.stream_layout_dirty = true;
+                self.stream_scroll_to_end = true;
+            }
+            return handled;
+        }
+        if self.category_input.is_focused() && self.category_edit_mode.is_some() {
+            return self.category_input.on_ime_composition(
                 hwnd,
                 lparam,
                 dwrite,
@@ -3477,8 +4165,19 @@ impl IslandPanel {
         changed |=
             self.note_editor
                 .on_ime_end_composition(hwnd, dwrite, panel_offset_px, dpi_scale);
+        let qc_ime_end = self.quick_capture_editor.on_ime_end_composition(
+            hwnd,
+            dwrite,
+            panel_offset_px,
+            dpi_scale,
+        );
+        if qc_ime_end {
+            self.stream_layout_dirty = true;
+            self.stream_scroll_to_end = true;
+        }
+        changed |= qc_ime_end;
         changed |=
-            self.theme_file_input
+            self.category_input
                 .on_ime_end_composition(hwnd, dwrite, panel_offset_px, dpi_scale);
         changed |=
             self.notes_dir_input
@@ -3517,17 +4216,52 @@ impl IslandPanel {
         theme: &Theme,
     ) -> windows_core::Result<()> {
         let pad = 14.0;
-        // 1. Top TabBar + Quick Actions
-        self.tab_bar.draw(dc, dwrite, theme)?;
-        draw_line(
+        // 0. Mist Porcelain surface: Mica-style vertical sheen + 1px top inner highlight
+        //    painted beneath the widgets over the Composition tint layer.
+        let panel_rect = RectDip::from_xywh(0.0, 0.0, self.width_dip, self.height_dip);
+        fill_vertical_gradient_rect(
             dc,
-            pad,
-            45.5,
-            self.width_dip - pad,
-            45.5,
-            theme.surface.divider,
-            1.0,
+            panel_rect,
+            theme.shell.panel_sheen_top,
+            0.52,
+            theme.shell.panel_sheen_bottom,
         )?;
+        stroke_top_highlight(
+            dc,
+            RectDip::from_xywh(1.0, 0.5, self.width_dip - 2.0, self.height_dip - 1.0),
+            (theme.metrics.expanded_radius_dip - 1.0).max(0.0),
+            theme.surface.card_highlight,
+        )?;
+
+        // 0b. Notes continuous-writing frame: independent full four-sided rounded card
+        // with an 8 DIP gap below the category capsules (no tab connection).
+        if !self.tab_bar.settings_open
+            && self.tab_bar.active_tab == PanelTab::Notes
+            && self.notes_view == NotesSubView::List
+        {
+            let box_r = self.notes_box_rect;
+            let box_radius = 14.0;
+            fill_rounded_rect(dc, box_r, box_radius, theme.surface.card_bg)?;
+            stroke_rounded_rect(
+                dc,
+                box_r.inset(0.5, 0.5),
+                box_radius - 0.5,
+                theme.surface.card_border,
+                1.0,
+            )?;
+            stroke_top_highlight(dc, box_r, box_radius, theme.surface.card_highlight)?;
+        }
+
+        // 1. Top browser-style TabBar (categories left, Mail + single Settings right)
+        let inline_editor_rect = if self.category_edit_mode.is_some() {
+            Some(self.category_input_rect)
+        } else {
+            None
+        };
+        self.tab_bar.draw(dc, dwrite, theme, inline_editor_rect)?;
+        if inline_editor_rect.is_some() {
+            self.category_input.draw(dc, dwrite, theme)?;
+        }
 
         // 1b. Optional GitHub Releases update notification banner
         self.draw_update_banner(dc, dwrite, theme)?;
@@ -3539,12 +4273,45 @@ impl IslandPanel {
             match self.tab_bar.active_tab {
                 PanelTab::Notes => match self.notes_view {
                     NotesSubView::List => {
+                        if self.stream_layout_dirty {
+                            self.relayout_stream(Some(dwrite));
+                        }
+                        self.sync_stream_geometry();
+                        let vp = self.stream_scroll.viewport;
+                        let sy = self.stream_scroll.scroll_y();
+                        let content_w = self.stream_content_width;
+                        let fs = self.stream_font_size;
+                        self.stream_scroll.push_viewport_clip(dc);
+                        for vis in 0..self.stream_indices.len() {
+                            let Some(&global_idx) = self.stream_indices.get(vis) else {
+                                continue;
+                            };
+                            let top = self.stream_tops.get(vis).copied().unwrap_or(0.0);
+                            let h = self.stream_heights.get(vis).copied().unwrap_or(0.0);
+                            let y = vp.top + top - sy;
+                            if y + h < vp.top - 2.0 || y > vp.bottom + 2.0 {
+                                continue;
+                            }
+                            let text = self
+                                .notes
+                                .get(global_idx)
+                                .map(|n| n.body.trim_end_matches('\n'))
+                                .unwrap_or("");
+                            let _ = draw_stream_line(
+                                dc,
+                                dwrite,
+                                text,
+                                vp.left,
+                                y,
+                                content_w,
+                                fs,
+                                theme.text.primary,
+                            );
+                        }
+                        self.quick_capture_editor.draw(dc, dwrite)?;
+                        self.stream_scroll.pop_viewport_clip(dc);
+                        self.stream_scroll.draw_scrollbar(dc, theme)?;
                         self.draw_conflict_banner(dc, dwrite, theme)?;
-                        self.notes_list.draw(dc, dwrite, theme)?;
-                        self.note_open_btn.draw(dc, dwrite, theme)?;
-                        self.note_edit_btn.draw(dc, dwrite, theme)?;
-                        self.note_new_btn.draw(dc, dwrite, theme)?;
-                        self.note_delete_btn.draw(dc, dwrite, theme)?;
                     }
                     NotesSubView::Reader => {
                         self.draw_conflict_banner(dc, dwrite, theme)?;
@@ -3568,7 +4335,7 @@ impl IslandPanel {
                             dwrite,
                             &title,
                             title_rect,
-                            theme.metrics.body_font_size,
+                            theme.metrics.title_font_size,
                             true,
                             TextAlign::Center,
                             true,
@@ -3597,7 +4364,7 @@ impl IslandPanel {
                             dwrite,
                             &title,
                             title_rect,
-                            theme.metrics.body_font_size,
+                            theme.metrics.title_font_size,
                             true,
                             TextAlign::Center,
                             true,
@@ -3618,10 +4385,28 @@ impl IslandPanel {
             }
         }
 
-        // 3. Bottom status bar
+        // 2b. Category context menu overlay
+        if self.category_menu_open.is_some() && self.category_menu_rect.height() > 1.0 {
+            self.draw_category_menu(dc, dwrite, theme)?;
+        }
+
+        // 3. Bottom status bar / toast: an accent dot marks transient toast feedback,
+        //    while ordinary hints stay quiet in muted text.
         let footer_text = self.footer_status_text();
+        let toast_active = self.status_toast.is_some();
+        let mut footer_left = pad + 2.0;
+        if toast_active {
+            fill_circle(
+                dc,
+                pad + 4.0,
+                self.height_dip - 14.0,
+                2.4,
+                theme.accent.primary,
+            )?;
+            footer_left = pad + 11.0;
+        }
         let footer_rect = RectDip::new(
-            pad + 2.0,
+            footer_left,
             self.height_dip - 22.0,
             self.width_dip - pad,
             self.height_dip - 6.0,
@@ -3632,11 +4417,81 @@ impl IslandPanel {
             &footer_text,
             footer_rect,
             theme.metrics.caption_font_size,
+            toast_active,
+            TextAlign::Leading,
+            true,
+            true,
+            if toast_active {
+                theme.text.secondary
+            } else {
+                theme.text.muted
+            },
+        )?;
+        Ok(())
+    }
+
+    fn draw_category_menu(
+        &self,
+        dc: &ID2D1DeviceContext,
+        dwrite: &IDWriteFactory,
+        theme: &Theme,
+    ) -> windows_core::Result<()> {
+        let menu = self.category_menu_rect;
+        let radius = theme.metrics.control_radius_dip;
+        let menu_bg = theme.shell.acrylic_tint.with_alpha(0.98);
+        fill_rounded_rect(dc, menu, radius, menu_bg)?;
+        stroke_rounded_rect(
+            dc,
+            menu.inset(0.5, 0.5),
+            (radius - 0.5).max(0.0),
+            theme.surface.card_border,
+            1.0,
+        )?;
+        stroke_top_highlight(dc, menu, radius, theme.surface.card_highlight)?;
+        let is_default = self.category_menu_open == Some(0);
+        let rename_r = self.category_menu_rename_rect;
+        let delete_r = self.category_menu_delete_rect;
+        draw_text(
+            dc,
+            dwrite,
+            "重命名",
+            rename_r,
+            theme.metrics.caption_font_size + 0.5,
             false,
             TextAlign::Leading,
             true,
             true,
-            theme.text.muted,
+            if is_default {
+                theme.text.disabled
+            } else {
+                theme.text.primary
+            },
+        )?;
+        let sep_y = (rename_r.bottom + delete_r.top) * 0.5;
+        draw_line(
+            dc,
+            menu.left + 8.0,
+            sep_y,
+            menu.right - 8.0,
+            sep_y,
+            theme.surface.divider,
+            1.0,
+        )?;
+        draw_text(
+            dc,
+            dwrite,
+            "删除分类",
+            delete_r,
+            theme.metrics.caption_font_size + 0.5,
+            false,
+            TextAlign::Leading,
+            true,
+            true,
+            if is_default {
+                theme.text.disabled
+            } else {
+                theme.status.danger
+            },
         )?;
         Ok(())
     }
@@ -3654,8 +4509,16 @@ impl IslandPanel {
             return Ok(());
         }
         let r = self.update_banner_rect;
-        fill_rounded_rect(dc, r, 8.0, theme.accent.soft_bg)?;
-        stroke_rounded_rect(dc, r.inset(0.5, 0.5), 7.5, theme.accent.border, 1.0)?;
+        let radius = theme.metrics.control_radius_dip;
+        fill_rounded_rect(dc, r, radius, theme.accent.soft_bg)?;
+        stroke_rounded_rect(
+            dc,
+            r.inset(0.5, 0.5),
+            (radius - 0.5).max(0.0),
+            theme.accent.border,
+            1.0,
+        )?;
+        stroke_top_highlight(dc, r, radius, theme.surface.card_highlight)?;
         let icon_r = RectDip::from_xywh(r.left + 8.0, r.center_y() - 6.5, 13.0, 13.0);
         draw_icon(dc, IconKind::Sparkle, icon_r, theme.accent.primary)?;
 
@@ -3694,8 +4557,16 @@ impl IslandPanel {
         }
         let r = self.conflict_banner_rect;
         let warn = theme.status.warning;
-        fill_rounded_rect(dc, r, 7.0, warn.with_alpha(0.18))?;
-        stroke_rounded_rect(dc, r.inset(0.5, 0.5), 6.5, warn.with_alpha(0.65), 1.0)?;
+        let radius = theme.metrics.control_radius_dip;
+        fill_rounded_rect(dc, r, radius, warn.with_alpha(0.14))?;
+        stroke_rounded_rect(
+            dc,
+            r.inset(0.5, 0.5),
+            (radius - 0.5).max(0.0),
+            warn.with_alpha(0.55),
+            1.0,
+        )?;
+        stroke_top_highlight(dc, r, radius, theme.surface.card_highlight)?;
         let icon_r = RectDip::from_xywh(r.left + 8.0, r.center_y() - 6.5, 13.0, 13.0);
         draw_icon(dc, IconKind::Warning, icon_r, warn)?;
         let first_name = &self.conflicts[0].file_name;
@@ -3741,54 +4612,74 @@ impl IslandPanel {
                 } else {
                     0.0
                 };
+            let vp_vis = |r: RectDip| r.bottom >= vp.top - 24.0 && r.top <= vp.bottom + 24.0;
 
             // Section 1 header: Theme
             let sec1_rect = RectDip::from_xywh(x + 1.0, vp.top - scroll_y, w, 16.0);
+            let theme_header = match &self.current_theme_file {
+                Some(file) => format!("主题外观 · 当前：{} · 文件：{file}", self.theme_summary),
+                None => format!("主题外观 · 当前：{} · 内置主题", self.theme_summary),
+            };
             draw_text(
                 dc,
                 dwrite,
-                &format!("主题外观 · 当前：{}", self.theme_summary),
+                &theme_header,
                 sec1_rect,
                 theme.metrics.caption_font_size,
                 true,
                 TextAlign::Leading,
                 true,
                 true,
-                theme.text.muted,
+                theme.text.secondary,
             )?;
 
             self.theme_dark_btn.draw(dc, dwrite, theme)?;
             self.theme_light_btn.draw(dc, dwrite, theme)?;
             self.theme_toml_btn.draw(dc, dwrite, theme)?;
 
-            let vp_vis = |r: RectDip| r.bottom >= vp.top - 24.0 && r.top <= vp.bottom + 24.0;
-            if vp_vis(self.theme_file_input.rect) {
-                self.theme_file_input.draw(dc, dwrite, theme)?;
-                self.theme_browse_btn.draw(dc, dwrite, theme)?;
-            }
-
-            // Subtle card container around switches
+            // Raised card container around switches
             let card_top = self.switch_autostart.row_rect.top - 4.0;
             let card_bottom = self.switch_update_auto.row_rect.bottom + 4.0;
-            fill_rounded_rect(
+            let card_rect = RectDip::new(x, card_top, x + w, card_bottom);
+            let card_r = theme.metrics.card_radius_dip;
+            fill_rounded_rect(dc, card_rect, card_r, theme.surface.card_bg)?;
+            stroke_rounded_rect(
                 dc,
-                RectDip::new(x, card_top, x + w, card_bottom),
-                theme.metrics.card_radius_dip,
-                theme.surface.card_bg,
+                card_rect.inset(0.5, 0.5),
+                (card_r - 0.5).max(0.0),
+                theme.surface.card_border,
+                1.0,
             )?;
+            stroke_top_highlight(dc, card_rect, card_r, theme.surface.card_highlight)?;
 
             let pad_row = |sw: &Switch| {
                 let mut copy = sw.clone();
                 copy.row_rect = copy.row_rect.inset(8.0, 0.0);
                 copy
             };
-            pad_row(&self.switch_autostart).draw(dc, dwrite, theme)?;
-            pad_row(&self.switch_dark_mode).draw(dc, dwrite, theme)?;
-            pad_row(&self.switch_split_bubble).draw(dc, dwrite, theme)?;
-            pad_row(&self.switch_edit_lock).draw(dc, dwrite, theme)?;
-            pad_row(&self.switch_hotkey_new).draw(dc, dwrite, theme)?;
-            pad_row(&self.switch_hotkey_toggle).draw(dc, dwrite, theme)?;
-            pad_row(&self.switch_update_auto).draw(dc, dwrite, theme)?;
+            let switch_rows = [
+                &self.switch_autostart,
+                &self.switch_edit_lock,
+                &self.switch_hotkey_new,
+                &self.switch_hotkey_toggle,
+                &self.switch_update_auto,
+            ];
+            for (idx, sw) in switch_rows.iter().enumerate() {
+                if idx > 0 {
+                    let prev = switch_rows[idx - 1].row_rect;
+                    let sep_y = (prev.bottom + sw.row_rect.top) * 0.5;
+                    draw_line(
+                        dc,
+                        x + 10.0,
+                        sep_y,
+                        x + w - 10.0,
+                        sep_y,
+                        theme.surface.divider,
+                        1.0,
+                    )?;
+                }
+                pad_row(sw).draw(dc, dwrite, theme)?;
+            }
 
             if vp_vis(self.notes_dir_input.rect) {
                 self.notes_dir_input.draw(dc, dwrite, theme)?;
@@ -3802,11 +4693,7 @@ impl IslandPanel {
             }
 
             // Section 4: Mail accounts management header & configured list
-            let mail_hdr_y = if let Some((_, first_r)) = self.mail_account_rows.first() {
-                first_r.top - 18.0
-            } else {
-                self.email_input.rect.top - 56.0
-            };
+            let mail_hdr_y = vp.top - scroll_y + self.mail_section_scroll_y + 4.0;
             draw_text(
                 dc,
                 dwrite,
@@ -3820,7 +4707,7 @@ impl IslandPanel {
                 TextAlign::Leading,
                 true,
                 true,
-                theme.text.muted,
+                theme.text.secondary,
             )?;
 
             for (acc_id, row_r) in &self.mail_account_rows {
@@ -3921,50 +4808,229 @@ impl IslandPanel {
                 }
             }
 
-            let form_title = if let Some(id) = &self.editing_account_id {
-                format!("编辑账号：{id}（授权码留空则保持不变）")
+            if !self.mail_form_open {
+                if vp_vis(self.mail_acc_add_btn.rect) {
+                    self.mail_acc_add_btn.draw(dc, dwrite, theme)?;
+                    let hint_r = RectDip::from_xywh(
+                        x + 4.0,
+                        self.mail_acc_add_btn.rect.bottom + 2.0,
+                        w,
+                        14.0,
+                    );
+                    draw_text(
+                        dc,
+                        dwrite,
+                        "点击展开分步表单 · 校验错误显示在对应字段下方",
+                        hint_r,
+                        theme.metrics.caption_font_size - 0.5,
+                        false,
+                        TextAlign::Leading,
+                        true,
+                        true,
+                        theme.text.muted,
+                    )?;
+                }
             } else {
-                "新增邮箱账号（授权码仅存入 Windows 凭据管理器）".to_string()
-            };
+                // Focused card form (step 1: address, step 2: auth code + options)
+                let card = self.mail_form_rect;
+                let card_r = theme.metrics.card_radius_dip;
+                fill_rounded_rect(dc, card, card_r, theme.surface.card_bg)?;
+                stroke_rounded_rect(
+                    dc,
+                    card.inset(0.5, 0.5),
+                    (card_r - 0.5).max(0.0),
+                    theme.accent.border,
+                    1.0,
+                )?;
+                stroke_top_highlight(dc, card, card_r, theme.surface.card_highlight)?;
+                let ix = card.left + 10.0;
+                let iw = (card.width() - 20.0).max(100.0);
+                let title = if self.editing_account_id.is_some() {
+                    "编辑邮箱账号"
+                } else {
+                    "添加邮箱账号"
+                };
+                draw_text(
+                    dc,
+                    dwrite,
+                    title,
+                    RectDip::from_xywh(ix, card.top + 8.0, iw * 0.55, 16.0),
+                    theme.metrics.body_font_size,
+                    true,
+                    TextAlign::Leading,
+                    true,
+                    true,
+                    theme.text.primary,
+                )?;
+                draw_text(
+                    dc,
+                    dwrite,
+                    &format!("第 {} 步 / 共 2 步", self.mail_form_step.clamp(1, 2)),
+                    RectDip::from_xywh(ix + iw * 0.55, card.top + 8.0, iw * 0.45, 16.0),
+                    theme.metrics.caption_font_size,
+                    false,
+                    TextAlign::Trailing,
+                    true,
+                    true,
+                    theme.text.muted,
+                )?;
+                // Step chips
+                let chips_y = card.top + 28.0;
+                let chip_w = (iw - 6.0) / 2.0;
+                let step1_active = self.mail_form_step <= 1;
+                let chip1 = RectDip::from_xywh(ix, chips_y, chip_w, 14.0);
+                let chip2 = RectDip::from_xywh(ix + chip_w + 6.0, chips_y, chip_w, 14.0);
+                draw_text(
+                    dc,
+                    dwrite,
+                    if step1_active {
+                        "1 邮箱地址"
+                    } else {
+                        "✓ 邮箱地址"
+                    },
+                    chip1,
+                    theme.metrics.caption_font_size,
+                    step1_active,
+                    TextAlign::Leading,
+                    true,
+                    true,
+                    if step1_active {
+                        theme.accent.primary
+                    } else {
+                        theme.status.success
+                    },
+                )?;
+                draw_text(
+                    dc,
+                    dwrite,
+                    "2 授权码",
+                    chip2,
+                    theme.metrics.caption_font_size,
+                    !step1_active,
+                    TextAlign::Leading,
+                    true,
+                    true,
+                    if step1_active {
+                        theme.text.muted
+                    } else {
+                        theme.accent.primary
+                    },
+                )?;
+
+                if self.mail_form_step <= 1 {
+                    if vp_vis(self.email_input.rect) {
+                        self.email_input.draw(dc, dwrite, theme)?;
+                    }
+                    if let Some(err) = &self.mail_email_error {
+                        draw_text(
+                            dc,
+                            dwrite,
+                            err,
+                            RectDip::from_xywh(
+                                ix + 1.0,
+                                self.email_input.rect.bottom + 1.0,
+                                iw,
+                                14.0,
+                            ),
+                            theme.metrics.caption_font_size - 0.5,
+                            false,
+                            TextAlign::Leading,
+                            true,
+                            true,
+                            theme.status.danger,
+                        )?;
+                    }
+                    if vp_vis(self.imap_host_input.rect) {
+                        self.imap_host_input.draw(dc, dwrite, theme)?;
+                    }
+                    if vp_vis(self.imap_port_input.rect) {
+                        self.imap_port_input.draw(dc, dwrite, theme)?;
+                    }
+                    if vp_vis(self.mail_acc_next_btn.rect) {
+                        self.mail_acc_next_btn.draw(dc, dwrite, theme)?;
+                        self.mail_acc_cancel_btn.draw(dc, dwrite, theme)?;
+                    }
+                } else {
+                    if vp_vis(self.password_input.rect) {
+                        self.password_input.draw(dc, dwrite, theme)?;
+                    }
+                    let msg_r = RectDip::from_xywh(
+                        ix + 1.0,
+                        self.password_input.rect.bottom + 1.0,
+                        iw,
+                        14.0,
+                    );
+                    if let Some(err) = &self.mail_password_error {
+                        draw_text(
+                            dc,
+                            dwrite,
+                            err,
+                            msg_r,
+                            theme.metrics.caption_font_size - 0.5,
+                            false,
+                            TextAlign::Leading,
+                            true,
+                            true,
+                            theme.status.danger,
+                        )?;
+                    } else if let Some((ok, msg)) = &self.mail_form_feedback {
+                        let display = if *ok {
+                            format!("✓ {msg}")
+                        } else {
+                            msg.clone()
+                        };
+                        draw_text(
+                            dc,
+                            dwrite,
+                            &display,
+                            msg_r,
+                            theme.metrics.caption_font_size - 0.5,
+                            false,
+                            TextAlign::Leading,
+                            true,
+                            true,
+                            if *ok {
+                                theme.status.success
+                            } else {
+                                theme.status.danger
+                            },
+                        )?;
+                    }
+                    if vp_vis(self.webmail_url_input.rect) {
+                        self.webmail_url_input.draw(dc, dwrite, theme)?;
+                    }
+                    if vp_vis(self.switch_mail_open_client.row_rect) {
+                        self.switch_mail_open_client.draw(dc, dwrite, theme)?;
+                    }
+                    if vp_vis(self.mail_acc_test_btn.rect) {
+                        self.mail_acc_test_btn.draw(dc, dwrite, theme)?;
+                        self.mail_acc_save_btn.draw(dc, dwrite, theme)?;
+                    }
+                    if vp_vis(self.mail_acc_back_btn.rect) {
+                        self.mail_acc_back_btn.draw(dc, dwrite, theme)?;
+                        if self.editing_account_id.is_some() {
+                            self.mail_acc_delete_btn.draw(dc, dwrite, theme)?;
+                        }
+                        self.mail_acc_cancel_btn.draw(dc, dwrite, theme)?;
+                    }
+                }
+            }
+
+            // Footer: autosave hint + check update / reset only
+            let hint_y = self.settings_check_update_btn.rect.top - 14.0;
             draw_text(
                 dc,
                 dwrite,
-                &form_title,
-                RectDip::from_xywh(x + 1.0, self.email_input.rect.top - 36.0, w, 14.0),
-                theme.metrics.caption_font_size,
+                "改动即自动保存 · 无需底部应用",
+                RectDip::from_xywh(x + 1.0, hint_y, w, 14.0),
+                theme.metrics.caption_font_size - 0.5,
                 false,
                 TextAlign::Leading,
                 true,
                 true,
-                theme.text.secondary,
+                theme.text.muted,
             )?;
-
-            if vp_vis(self.email_input.rect) {
-                self.email_input.draw(dc, dwrite, theme)?;
-            }
-            if vp_vis(self.imap_host_input.rect) {
-                self.imap_host_input.draw(dc, dwrite, theme)?;
-            }
-            if vp_vis(self.imap_port_input.rect) {
-                self.imap_port_input.draw(dc, dwrite, theme)?;
-            }
-            if vp_vis(self.password_input.rect) {
-                self.password_input.draw(dc, dwrite, theme)?;
-            }
-            if vp_vis(self.webmail_url_input.rect) {
-                self.webmail_url_input.draw(dc, dwrite, theme)?;
-            }
-            if vp_vis(self.switch_mail_open_client.row_rect) {
-                self.switch_mail_open_client.draw(dc, dwrite, theme)?;
-            }
-            if vp_vis(self.mail_acc_save_btn.rect) {
-                self.mail_acc_save_btn.draw(dc, dwrite, theme)?;
-                self.mail_acc_new_btn.draw(dc, dwrite, theme)?;
-                self.mail_acc_delete_btn.draw(dc, dwrite, theme)?;
-            }
-
-            if vp_vis(self.settings_apply_btn.rect) {
-                self.settings_apply_btn.draw(dc, dwrite, theme)?;
+            if vp_vis(self.settings_check_update_btn.rect) {
                 self.settings_check_update_btn.draw(dc, dwrite, theme)?;
                 self.settings_reset_btn.draw(dc, dwrite, theme)?;
             }
@@ -3977,6 +5043,12 @@ impl IslandPanel {
     }
 
     fn footer_status_text(&self) -> String {
+        if !self.tab_bar.settings_open
+            && self.tab_bar.active_tab == PanelTab::Notes
+            && self.notes_view == NotesSubView::Editor
+        {
+            return "Ctrl+S 保存 · Esc 保存并收起 · Ctrl+Z 撤销".to_string();
+        }
         if let Some(toast) = &self.status_toast {
             return format!("{toast} · {}", self.theme_summary);
         }
@@ -3988,11 +5060,9 @@ impl IslandPanel {
         }
         match self.tab_bar.active_tab {
             PanelTab::Notes => match self.notes_view {
-                NotesSubView::List => format!(
-                    "共 {} 条便签 · 点击阅读 / 双击编辑 · 备份 {} 份",
-                    self.notes.len(),
-                    self.backup_count
-                ),
+                NotesSubView::List => {
+                    "回车保存 · Shift+Enter 换行 · 点击行编辑 · 右键阅读 · Esc 收起".to_string()
+                }
                 NotesSubView::Reader => {
                     let tasks = self.markdown_view.document().tasks;
                     if tasks.total > 0 {
@@ -4007,10 +5077,7 @@ impl IslandPanel {
                         )
                     }
                 }
-                NotesSubView::Editor => format!(
-                    "{} · Esc 或点击岛外保存收起",
-                    self.note_editor.status_summary()
-                ),
+                NotesSubView::Editor => "Ctrl+S 保存 · Esc 保存并收起 · Ctrl+Z 撤销".to_string(),
             },
             PanelTab::Mail => {
                 let visible = self.visible_mails();
@@ -4056,9 +5123,6 @@ impl IslandPanel {
 
     fn sync_note_buttons(&mut self) {
         let has_notes = !self.notes.is_empty();
-        self.note_open_btn.disabled = !has_notes;
-        self.note_edit_btn.disabled = !has_notes;
-        self.note_delete_btn.disabled = !has_notes;
         self.reader_delete_btn.disabled = self.active_note().is_none();
         self.reader_edit_btn.label = if has_notes {
             "编辑".to_string()
@@ -4067,12 +5131,109 @@ impl IslandPanel {
         };
     }
 
-    fn refresh_notes_list(&mut self, now_unix: i64) {
-        let items = build_note_list_items(&self.notes, now_unix);
-        self.notes_list.set_items(items);
-        if let Some(idx) = self.active_note_index() {
-            self.notes_list.selected = Some(idx);
+    /// Global note indices in the active category, oldest-first so the stream reads
+    /// top-to-bottom in writing order and newly appended notes land at the end.
+    fn stream_note_indices(&self) -> Vec<usize> {
+        let active = self.tab_bar.active_category_name();
+        let mut idxs: Vec<usize> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.category_label() == active)
+            .map(|(idx, _)| idx)
+            .collect();
+        idxs.sort_by_key(|&idx| self.notes[idx].updated_unix);
+        idxs
+    }
+
+    fn refresh_notes_stream(&mut self) {
+        self.stream_indices = self.stream_note_indices();
+        self.stream_layout_dirty = true;
+    }
+
+    /// Visible saved line index under `pt` (panel DIPs), if any.
+    fn stream_line_at(&self, pt: PointDip) -> Option<usize> {
+        if !self.stream_scroll.viewport.contains(pt) || self.stream_scroll.hit_scrollbar(pt) {
+            return None;
         }
+        let local_y = pt.y - self.stream_scroll.viewport.top + self.stream_scroll.scroll_y();
+        if local_y < 0.0 {
+            return None;
+        }
+        for vis in 0..self.stream_indices.len() {
+            let top = self.stream_tops.get(vis).copied().unwrap_or(0.0);
+            let h = self.stream_heights.get(vis).copied().unwrap_or(0.0);
+            if local_y >= top && local_y < top + h {
+                return Some(vis);
+            }
+        }
+        None
+    }
+
+    /// Lay out the saved lines followed by the inline editor at the end of the stream.
+    /// With `dwrite == None` (layout pass) line heights are estimated; the draw pass
+    /// always re-runs with DirectWrite for exact metrics.
+    fn relayout_stream(&mut self, dwrite: Option<&IDWriteFactory>) {
+        let vp = self.stream_scroll.viewport;
+        let content_w = (vp.width() - 10.0).max(80.0);
+        self.stream_content_width = content_w;
+        let fs = self.stream_font_size;
+        let line_h = (fs * 1.48).round().max(14.0);
+        self.stream_indices = self.stream_note_indices();
+        self.stream_tops.clear();
+        self.stream_heights.clear();
+        let mut y = 0.0f32;
+        let mut heights = Vec::with_capacity(self.stream_indices.len());
+        for &gi in &self.stream_indices {
+            let text = self.notes[gi].body.trim_end_matches('\n');
+            let h = match dwrite {
+                Some(dw) => measure_stream_line_height(dw, text, content_w, fs),
+                None => {
+                    let lines = text.lines().count().max(1) as f32;
+                    lines * line_h
+                }
+            };
+            self.stream_tops.push(y);
+            heights.push(h);
+            y += h + STREAM_NOTE_GAP;
+        }
+        self.stream_heights = heights;
+        self.stream_editor_top = y;
+        let editor_h = self
+            .quick_capture_editor
+            .preferred_height_dip(dwrite, content_w)
+            .max(line_h);
+        self.stream_editor_height = editor_h;
+        let total = self.stream_editor_top + editor_h;
+        self.stream_scroll.set_content_height(total);
+        self.stream_layout_dirty = false;
+        self.sync_stream_geometry();
+        if self.stream_scroll_to_end {
+            let max_scroll = self.stream_scroll.max_scroll();
+            self.stream_scroll.set_scroll_immediate(max_scroll);
+            // Consume once exact DirectWrite line metrics are in place; the layout-only
+            // estimate pass keeps the flag so the draw pass can settle the real end.
+            if dwrite.is_some() {
+                self.stream_scroll_to_end = false;
+            }
+            self.sync_stream_geometry();
+        }
+    }
+
+    /// Place the inline editor box at the stream end (panel DIPs) after scroll changes.
+    fn sync_stream_geometry(&mut self) {
+        let vp = self.stream_scroll.viewport;
+        let sy = self.stream_scroll.scroll_y();
+        let top = vp.top + self.stream_editor_top - sy;
+        let rect = RectDip::new(
+            vp.left,
+            top,
+            vp.left + self.stream_content_width,
+            top + self.stream_editor_height,
+        );
+        self.quick_capture_rect = rect;
+        self.quick_capture_editor
+            .set_box_rect_dip(rect.to_editor_rect());
     }
 
     fn open_note_for_edit(
@@ -4092,6 +5253,7 @@ impl IslandPanel {
             self.active_text = ActiveTextTarget::NoteEditor;
             self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
             self.status_toast = None;
+            self.layout(self.width_dip, self.height_dip);
         }
     }
 
@@ -4111,7 +5273,20 @@ impl IslandPanel {
         self.notes_view = NotesSubView::Editor;
         self.active_text = ActiveTextTarget::NoteEditor;
         self.focus_active_text(hwnd, true, dwrite, panel_offset_px, dpi_scale);
+        self.layout(self.width_dip, self.height_dip);
         self.status_toast = Some("新建便签（空内容退出时自动丢弃）".to_string());
+    }
+
+    fn active_category_name(&self) -> String {
+        self.tab_bar.active_category_name().to_string()
+    }
+
+    fn category_for_note_id(&self, id: &str) -> String {
+        self.notes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.category_label().to_string())
+            .unwrap_or_else(|| self.active_category_name())
     }
 
     fn commit_editor_into_update(&mut self, update: &mut PanelUpdate) -> Option<PanelCommand> {
@@ -4129,15 +5304,21 @@ impl IslandPanel {
                     update.log_event = Some("NOTE_DRAFT_DISCARDED".to_string());
                     None
                 } else {
-                    update.log_event = Some(format!("NOTE_CREATED len={}", raw_body.len()));
+                    let category = self.active_category_name();
+                    update.log_event = Some(format!(
+                        "NOTE_CREATED len={} category={category:?}",
+                        raw_body.len()
+                    ));
                     Some(PanelCommand::SaveNote {
                         id: None,
                         body: raw_body,
+                        category,
                     })
                 }
             }
             Some(id) => {
                 let cleaned = raw_body.trim_end_matches('\n');
+                let category = self.category_for_note_id(&id);
                 if cleaned == original.trim_end_matches('\n') {
                     update.log_event = Some(format!("NOTE_UNCHANGED id={id}"));
                     None
@@ -4153,10 +5334,332 @@ impl IslandPanel {
                     Some(PanelCommand::SaveNote {
                         id: Some(id),
                         body: cleaned.to_string(),
+                        category,
                     })
                 }
             }
         }
+    }
+
+    /// Ctrl+S in the note editor: persist immediately but stay in Editor view.
+    fn save_editor_in_place(&mut self, update: &mut PanelUpdate) -> Option<PanelCommand> {
+        if self.notes_view != NotesSubView::Editor {
+            return None;
+        }
+        let raw = self.note_editor.text().to_string();
+        let cleaned = raw.trim_end_matches('\n').to_string();
+        if Note::is_empty_draft(&cleaned) {
+            self.status_toast = Some("内容为空，未保存".to_string());
+            update.log_event = Some("NOTE_EMPTY_KEPT".to_string());
+            return None;
+        }
+        match self.editing_note_id.clone() {
+            None => {
+                let now = unix_now();
+                let id = Note::generate_id(now, &self.notes);
+                let category = self.active_category_name();
+                self.notes.push(Note::with_category(
+                    id.clone(),
+                    now,
+                    &cleaned,
+                    category.clone(),
+                ));
+                self.active_note_id = Some(id.clone());
+                self.editing_note_id = Some(id.clone());
+                self.editing_original_body = cleaned.clone();
+                self.status_toast = Some("便签已保存".to_string());
+                update.log_event = Some(format!("NOTE_SAVED_CTRL_S id={id} len={}", cleaned.len()));
+                self.refresh_notes_stream();
+                self.sync_reader_source(false);
+                Some(PanelCommand::SaveNote {
+                    id: Some(id),
+                    body: cleaned,
+                    category,
+                })
+            }
+            Some(id) => {
+                if cleaned == self.editing_original_body.trim_end_matches('\n') {
+                    self.status_toast = Some("便签已保存".to_string());
+                    update.log_event = Some(format!("NOTE_UNCHANGED id={id}"));
+                    return None;
+                }
+                let category = self.category_for_note_id(&id);
+                if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+                    note.body = cleaned.clone();
+                    note.updated_unix = unix_now();
+                }
+                self.editing_original_body = cleaned.clone();
+                self.status_toast = Some("便签已保存".to_string());
+                update.log_event = Some(format!("NOTE_SAVED_CTRL_S id={id} len={}", cleaned.len()));
+                self.refresh_notes_stream();
+                self.sync_reader_source(false);
+                Some(PanelCommand::SaveNote {
+                    id: Some(id),
+                    body: cleaned,
+                    category,
+                })
+            }
+        }
+    }
+
+    fn begin_add_category(&mut self) {
+        self.category_menu_open = None;
+        self.category_edit_mode = Some(CategoryEditMode::Adding);
+        self.category_input.set_text("");
+        self.active_text = ActiveTextTarget::CategoryInput;
+        self.layout(self.width_dip, self.height_dip);
+    }
+
+    fn begin_rename_category(&mut self, idx: usize) {
+        if idx == 0 || idx >= self.tab_bar.categories.len() {
+            return;
+        }
+        let name = self.tab_bar.categories[idx].clone();
+        self.category_menu_open = None;
+        self.category_edit_mode = Some(CategoryEditMode::Renaming(idx));
+        self.category_input.set_text(&name);
+        self.active_text = ActiveTextTarget::CategoryInput;
+        self.layout(self.width_dip, self.height_dip);
+    }
+
+    fn cancel_category_editor(&mut self) {
+        self.category_edit_mode = None;
+        self.category_input.set_text("");
+        if matches!(self.active_text, ActiveTextTarget::CategoryInput) {
+            self.active_text = ActiveTextTarget::None;
+        }
+        self.layout(self.width_dip, self.height_dip);
+    }
+
+    fn commit_category_editor(&mut self, update: &mut PanelUpdate) {
+        let Some(mode) = self.category_edit_mode.take() else {
+            return;
+        };
+        let raw = self.category_input.text().trim().to_string();
+        self.category_input.set_text("");
+        self.active_text = ActiveTextTarget::None;
+        if raw.is_empty() {
+            self.layout(self.width_dip, self.height_dip);
+            return;
+        }
+        let name = normalize_category(&raw);
+        if name == DEFAULT_CATEGORY {
+            self.status_toast = Some("默认分类已存在".to_string());
+            self.layout(self.width_dip, self.height_dip);
+            return;
+        }
+        match mode {
+            CategoryEditMode::Adding => {
+                if let Some(pos) = self.tab_bar.categories.iter().position(|c| c == &name) {
+                    self.tab_bar.set_active_category(pos);
+                } else {
+                    self.tab_bar.categories.push(name.clone());
+                    let idx = self.tab_bar.categories.len() - 1;
+                    self.tab_bar.set_active_category(idx);
+                }
+                self.tab_bar.active_tab = PanelTab::Notes;
+                self.tab_bar.settings_open = false;
+                self.tab_bar.settings_btn.active = false;
+                self.notes_view = NotesSubView::List;
+                self.active_note_id = None;
+                self.refresh_notes_stream();
+                self.status_toast = Some(format!("已新增分类「{name}」"));
+                update.log_event = Some(format!("CATEGORY_ADDED name={name}"));
+            }
+            CategoryEditMode::Renaming(idx) => {
+                if idx == 0 || idx >= self.tab_bar.categories.len() {
+                    self.layout(self.width_dip, self.height_dip);
+                    return;
+                }
+                let old = self.tab_bar.categories[idx].clone();
+                if old == name {
+                    self.layout(self.width_dip, self.height_dip);
+                    return;
+                }
+                if self
+                    .tab_bar
+                    .categories
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| i != idx && c == &name)
+                {
+                    self.status_toast = Some(format!("分类「{name}」已存在"));
+                    self.layout(self.width_dip, self.height_dip);
+                    return;
+                }
+                self.tab_bar.categories[idx] = name.clone();
+                for note in self.notes.iter_mut() {
+                    if note.category_label() == old {
+                        note.category = name.clone();
+                    }
+                }
+                self.refresh_notes_stream();
+                update.commands.push(PanelCommand::RenameNoteCategory {
+                    from: old.clone(),
+                    to: name.clone(),
+                });
+                self.status_toast = Some(format!("已将分类「{old}」重命名为「{name}」"));
+                update.log_event = Some(format!("CATEGORY_RENAMED from={old} to={name}"));
+            }
+        }
+        self.layout(self.width_dip, self.height_dip);
+        update.redraw = true;
+    }
+
+    fn close_category_menu(&mut self) {
+        self.category_menu_open = None;
+        self.category_menu_rect = RectDip::default();
+        self.category_menu_rename_rect = RectDip::default();
+        self.category_menu_delete_rect = RectDip::default();
+    }
+
+    fn delete_category_by_index(&mut self, idx: usize, update: &mut PanelUpdate) {
+        if idx == 0 || idx >= self.tab_bar.categories.len() {
+            return;
+        }
+        let name = self.tab_bar.categories.remove(idx);
+        let active = if self.tab_bar.active_category == idx {
+            0
+        } else if self.tab_bar.active_category > idx {
+            self.tab_bar.active_category - 1
+        } else {
+            self.tab_bar.active_category
+        };
+        let cats = self.tab_bar.categories.clone();
+        self.tab_bar.set_categories(cats, active);
+        for note in self.notes.iter_mut() {
+            if note.category_label() == name {
+                note.category = DEFAULT_CATEGORY.to_string();
+            }
+        }
+        self.refresh_notes_stream();
+        update
+            .commands
+            .push(PanelCommand::DeleteNoteCategory { name: name.clone() });
+        self.status_toast = Some(format!("已删除分类「{name}」，便签已归入默认"));
+        update.log_event = Some(format!("CATEGORY_DELETED name={name}"));
+        update.redraw = true;
+        self.layout(self.width_dip, self.height_dip);
+    }
+
+    /// Commit any changed settings text fields (blur / Enter / selecting another control).
+    pub fn commit_pending_settings(&mut self) -> PanelUpdate {
+        let mut update = PanelUpdate::default();
+        if !self.tab_bar.settings_open {
+            return update;
+        }
+        let notes_dir = self.notes_dir_input.text().trim().to_string();
+        if notes_dir != self.last_notes_dir_applied {
+            self.last_notes_dir_applied = notes_dir.clone();
+            let opt = if notes_dir.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(&notes_dir))
+            };
+            update.commands.push(PanelCommand::UpdateNotesDir(opt));
+            self.status_toast = Some("已保存便签存储目录并自动保存".to_string());
+            update.log_event = Some(format!("SETTING_AUTOSAVE notes_dir={notes_dir:?}"));
+            update.redraw = true;
+        }
+        let hk_new = self.hotkey_new_input.text().trim().to_string();
+        let hk_toggle = self.hotkey_toggle_input.text().trim().to_string();
+        if hk_new != self.last_hotkey_new_applied || hk_toggle != self.last_hotkey_toggle_applied {
+            self.last_hotkey_new_applied = hk_new.clone();
+            self.last_hotkey_toggle_applied = hk_toggle.clone();
+            if let Some(hk) = self.build_hotkey_settings_from_ui() {
+                update.commands.push(PanelCommand::UpdateHotkeys(hk));
+                self.status_toast = Some("快捷键已保存并自动保存".to_string());
+                update.log_event = Some("SETTING_AUTOSAVE hotkeys".to_string());
+            } else {
+                self.status_toast = Some("快捷键格式无效（示例：Ctrl+Alt+N）".to_string());
+                update.log_event = Some("SETTING_AUTOSAVE hotkeys_invalid".to_string());
+            }
+            update.redraw = true;
+        }
+        update
+    }
+
+    fn validate_mail_form_step1(&mut self) -> Result<(String, u16, String), String> {
+        let email = self.email_input.text().trim().to_string();
+        if email.is_empty() || !email.contains('@') || email.chars().any(char::is_whitespace) {
+            return Err("请输入有效的邮箱地址（例如 name@163.com）".to_string());
+        }
+        let (inferred_host, inferred_port, inferred_webmail) = infer_imap_provider(&email);
+        let host_raw = self.imap_host_input.text().trim();
+        let host = if host_raw.is_empty() {
+            inferred_host
+        } else {
+            host_raw.to_string()
+        };
+        if host.is_empty() {
+            return Err("请填写 IMAP 服务器地址".to_string());
+        }
+        let port_raw = self.imap_port_input.text().trim();
+        let port = if port_raw.is_empty() {
+            inferred_port
+        } else {
+            port_raw
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "IMAP 端口无效（常用 TLS 端口 993）".to_string())?
+        };
+        let webmail_raw = self.webmail_url_input.text().trim();
+        let webmail = if webmail_raw.is_empty() {
+            inferred_webmail
+        } else {
+            webmail_raw.to_string()
+        };
+        Ok((host, port, webmail))
+    }
+
+    fn apply_mail_form_error(&mut self, err: &str) {
+        if err.contains("邮箱") || err.contains("IMAP 服务器") || err.contains("端口") {
+            self.mail_email_error = Some(err.to_string());
+            self.mail_form_step = 1;
+        } else {
+            self.mail_password_error = Some(err.to_string());
+        }
+        self.status_toast = Some(err.to_string());
+    }
+
+    fn submit_quick_capture(&mut self, update: &mut PanelUpdate, dwrite: Option<&IDWriteFactory>) {
+        let raw = self.quick_capture_editor.text().to_string();
+        let cleaned = raw.trim().to_string();
+        if cleaned.is_empty() {
+            self.quick_capture_editor.set_text("");
+            self.stream_layout_dirty = true;
+            update.redraw = true;
+            return;
+        }
+        let now = unix_now();
+        let id = Note::generate_id(now, &self.notes);
+        let category = self.active_category_name();
+        let body = raw.trim_end_matches('\n').to_string();
+        self.notes.push(Note::with_category(
+            id.clone(),
+            now,
+            &body,
+            category.clone(),
+        ));
+        self.active_note_id = Some(id.clone());
+        self.quick_capture_editor.set_text("");
+        self.quick_capture_editor.reset_caret_blink();
+        self.status_toast = Some("已保存 · 可继续输入".to_string());
+        update.commands.push(PanelCommand::SaveNote {
+            id: Some(id.clone()),
+            body: body.clone(),
+            category: category.clone(),
+        });
+        update.log_event = Some(format!(
+            "QUICK_NOTE_SAVED id={id} category={category:?} len={}",
+            body.len()
+        ));
+        self.refresh_notes_stream();
+        self.layout(self.width_dip, self.height_dip);
+        self.stream_scroll_to_end = true;
+        self.relayout_stream(dwrite);
+        update.redraw = true;
     }
 
     fn build_hotkey_settings_from_ui(&self) -> Option<HotkeySettings> {
@@ -4252,7 +5755,16 @@ impl IslandPanel {
 
         if self.visible_mails().is_empty() {
             let vp = self.mail_list.scroll.viewport;
-            fill_rounded_rect(dc, vp, theme.metrics.card_radius_dip, theme.surface.card_bg)?;
+            let vp_r = theme.metrics.card_radius_dip;
+            fill_rounded_rect(dc, vp, vp_r, theme.surface.card_bg)?;
+            stroke_rounded_rect(
+                dc,
+                vp.inset(0.5, 0.5),
+                (vp_r - 0.5).max(0.0),
+                theme.surface.card_border,
+                1.0,
+            )?;
+            stroke_top_highlight(dc, vp, vp_r, theme.surface.card_highlight)?;
             let icon_r = RectDip::from_xywh(vp.center_x() - 12.0, vp.center_y() - 44.0, 24.0, 24.0);
             draw_icon(dc, IconKind::Mail, icon_r, theme.text.muted)?;
             let empty_msg = if self.mail_accounts.is_empty() {
@@ -4337,17 +5849,26 @@ impl IslandPanel {
             theme.text.primary,
         )?;
 
-        // Prominent OTP highlight card with one-click copy
+        // Prominent OTP highlight card with one-click copy:
+        // the 28 px code is the single large focal point on the panel, washed
+        // with the restrained cobalt accent instead of warning yellow.
         if let Some(code) = &mail.otp_code {
             let card = self.mail_reader_otp_card_rect;
-            let accent = theme.status.warning;
-            fill_rounded_rect(dc, card, 10.0, accent.with_alpha(0.16))?;
-            stroke_rounded_rect(dc, card.inset(0.5, 0.5), 9.5, accent.with_alpha(0.60), 1.0)?;
+            let card_r = theme.metrics.card_radius_dip;
+            fill_rounded_rect(dc, card, card_r, theme.accent.soft_bg)?;
+            stroke_rounded_rect(
+                dc,
+                card.inset(0.5, 0.5),
+                (card_r - 0.5).max(0.0),
+                theme.accent.border,
+                1.0,
+            )?;
+            stroke_top_highlight(dc, card, card_r, theme.surface.card_highlight)?;
             let lbl_r = RectDip::new(
                 card.left + 12.0,
-                card.top + 4.0,
-                card.left + 90.0,
-                card.top + 17.0,
+                card.top + 5.0,
+                card.left + 110.0,
+                card.top + 19.0,
             );
             draw_text(
                 dc,
@@ -4359,11 +5880,11 @@ impl IslandPanel {
                 TextAlign::Leading,
                 true,
                 true,
-                accent,
+                theme.accent.primary,
             )?;
             let code_r = RectDip::new(
                 card.left + 12.0,
-                card.top + 16.0,
+                card.top + 18.0,
                 self.mail_reader_copy_btn.rect.left - 8.0,
                 card.bottom - 3.0,
             );
@@ -4372,7 +5893,7 @@ impl IslandPanel {
                 dwrite,
                 code,
                 code_r,
-                17.5,
+                28.0,
                 true,
                 TextAlign::Leading,
                 true,
@@ -4384,17 +5905,22 @@ impl IslandPanel {
 
         // Scrollable plain-text full content card
         let vp = self.mail_reader_scroll.viewport;
-        fill_rounded_rect(dc, vp, theme.metrics.card_radius_dip, theme.surface.card_bg)?;
+        let vp_r = theme.metrics.card_radius_dip;
+        fill_rounded_rect(dc, vp, vp_r, theme.surface.card_bg)?;
         stroke_rounded_rect(
             dc,
             vp.inset(0.5, 0.5),
-            theme.metrics.card_radius_dip - 0.5,
-            theme.surface.divider,
+            (vp_r - 0.5).max(0.0),
+            theme.surface.card_border,
             1.0,
         )?;
+        stroke_top_highlight(dc, vp, vp_r, theme.surface.card_highlight)?;
 
-        let inner_pad = 10.0;
-        let text_w = (vp.width() - inner_pad * 2.0 - 8.0).max(80.0);
+        // Tighter vertical rhythm keeps a typical 2-paragraph OTP mail readable
+        // without scrolling while the 56 DIP OTP card stays the visual anchor.
+        let pad_x = 10.0;
+        let pad_y = 5.0;
+        let text_w = (vp.width() - pad_x * 2.0 - 8.0).max(80.0);
         let subj_h = measure_wrapped_text_height(
             dwrite,
             &mail.subject,
@@ -4414,18 +5940,18 @@ impl IslandPanel {
             theme.metrics.body_font_size - 0.5,
             false,
         );
-        let total_h = inner_pad + subj_h + 18.0 + body_h + inner_pad * 2.0;
+        let total_h = pad_y + subj_h + 2.0 + 14.0 + 1.0 + body_h + pad_y;
         self.mail_reader_scroll.set_content_height(total_h);
 
         let scroll_y = self.mail_reader_scroll.scroll_y();
         self.mail_reader_scroll.push_viewport_clip(dc);
         let draw_res = (|| -> windows_core::Result<()> {
-            let mut y = vp.top + inner_pad - scroll_y;
+            let mut y = vp.top + pad_y - scroll_y;
             draw_text(
                 dc,
                 dwrite,
                 &mail.subject,
-                RectDip::from_xywh(vp.left + inner_pad, y, text_w, subj_h + 2.0),
+                RectDip::from_xywh(vp.left + pad_x, y, text_w, subj_h + 2.0),
                 theme.metrics.body_font_size + 0.5,
                 true,
                 TextAlign::Leading,
@@ -4433,7 +5959,7 @@ impl IslandPanel {
                 false,
                 theme.text.primary,
             )?;
-            y += subj_h + 4.0;
+            y += subj_h + 2.0;
             let addr_line = if mail.sender_address.is_empty() {
                 mail.account_email.clone()
             } else {
@@ -4446,7 +5972,7 @@ impl IslandPanel {
                 dc,
                 dwrite,
                 &addr_line,
-                RectDip::from_xywh(vp.left + inner_pad, y, text_w, 14.0),
+                RectDip::from_xywh(vp.left + pad_x, y, text_w, 14.0),
                 theme.metrics.caption_font_size - 0.5,
                 false,
                 TextAlign::Leading,
@@ -4454,13 +5980,13 @@ impl IslandPanel {
                 true,
                 theme.text.muted,
             )?;
-            y += 18.0;
+            y += 14.0;
             draw_line(
                 dc,
-                vp.left + inner_pad,
-                y - 4.0,
-                vp.left + inner_pad + text_w,
-                y - 4.0,
+                vp.left + pad_x,
+                y - 2.5,
+                vp.left + pad_x + text_w,
+                y - 2.5,
                 theme.surface.divider,
                 1.0,
             )?;
@@ -4468,7 +5994,7 @@ impl IslandPanel {
                 dc,
                 dwrite,
                 body_display,
-                RectDip::from_xywh(vp.left + inner_pad, y + 2.0, text_w, body_h + 6.0),
+                RectDip::from_xywh(vp.left + pad_x, y + 1.0, text_w, body_h + 4.0),
                 theme.metrics.body_font_size - 0.5,
                 false,
                 TextAlign::Leading,
@@ -4506,7 +6032,7 @@ impl IslandPanel {
         self.mails.iter().find(|m| m.id == id && !m.dismissed)
     }
 
-    fn copy_mail_otp_by_id(&mut self, hwnd: HWND, mail_id: &str) -> PanelUpdate {
+    pub fn copy_mail_otp_by_id(&mut self, hwnd: HWND, mail_id: &str) -> PanelUpdate {
         let mut update = PanelUpdate::redraw();
         if let Some(mail) = self.mails.iter().find(|m| m.id == mail_id) {
             if let Some(code) = mail.otp_code.clone() {
@@ -4537,7 +6063,7 @@ impl IslandPanel {
         update
     }
 
-    fn dismiss_mail_by_id(&mut self, mail_id: &str) -> PanelUpdate {
+    pub fn dismiss_mail_by_id(&mut self, mail_id: &str) -> PanelUpdate {
         let mut update = PanelUpdate::redraw();
         if let Some(mail) = self.mails.iter_mut().find(|m| m.id == mail_id) {
             let account_id = mail.account_id.clone();
@@ -4555,6 +6081,17 @@ impl IslandPanel {
                 .commands
                 .push(PanelCommand::DismissMail { account_id, uid });
             update.log_event = Some(format!("MAIL_DISMISSED id={mail_id} uid={uid}"));
+        }
+        update
+    }
+
+    pub fn dismiss_update_notice(&mut self) -> PanelUpdate {
+        let mut update = PanelUpdate::redraw();
+        if self.active_update_notice().is_some() {
+            self.update_dismissed = true;
+            self.layout(self.width_dip, self.height_dip);
+            update.commands.push(PanelCommand::DismissUpdateNotice);
+            update.log_event = Some("UPDATE_NOTICE_DISMISSED".to_string());
         }
         update
     }
@@ -4618,7 +6155,7 @@ impl IslandPanel {
 
     fn build_mail_account_from_form(&self) -> Result<(MailAccountConfig, Option<String>), String> {
         let email = self.email_input.text().trim().to_string();
-        if email.is_empty() || !email.contains('@') {
+        if email.is_empty() || !email.contains('@') || email.chars().any(char::is_whitespace) {
             return Err("请输入有效的邮箱地址（例如 name@163.com）".to_string());
         }
         let (inferred_host, inferred_port, inferred_webmail) = infer_imap_provider(&email);
@@ -4729,30 +6266,6 @@ impl IslandPanel {
     }
 }
 
-fn build_note_list_items(notes: &[Note], now_unix: i64) -> Vec<ListItem> {
-    notes
-        .iter()
-        .map(|n| {
-            let stats = n.task_stats();
-            let badge = if stats.total > 0 {
-                Some(format!("{}/{}", stats.completed, stats.total))
-            } else {
-                None
-            };
-            ListItem {
-                id: n.id.clone(),
-                title: n.title(),
-                subtitle: n.preview(),
-                meta: format_relative_time(n.updated_unix, now_unix),
-                badge,
-                unread: false,
-                action_label: Some("编辑".to_string()),
-                action_disabled: false,
-            }
-        })
-        .collect()
-}
-
 fn build_mail_list_items(mails: &[&MailMessage], now_unix: i64) -> Vec<ListItem> {
     mails
         .iter()
@@ -4780,7 +6293,7 @@ mod tests {
     #[test]
     fn panel_switches_tabs_settings_and_theme_commands() {
         let theme = Theme::dark();
-        let mut panel = IslandPanel::new(&theme, false);
+        let mut panel = IslandPanel::new(&theme);
         assert_eq!(panel.active_tab(), PanelTab::Notes);
         assert!(!panel.is_settings_open());
 
@@ -4816,9 +6329,70 @@ mod tests {
     }
 
     #[test]
+    fn notes_stream_single_click_edits_and_right_click_opens_reader() {
+        let theme = Theme::dark();
+        let mut panel = IslandPanel::new(&theme);
+        panel.apply_notes_snapshot(
+            vec![Note::new("n1", 1_797_408_000, "便签正文")],
+            Vec::new(),
+            PathBuf::from(r"D:\Notes"),
+            0,
+            None,
+            1_797_408_010,
+        );
+        panel.select_tab(PanelTab::Notes);
+        panel.set_notes_sub_view(NotesSubView::List);
+        panel.layout(
+            theme.metrics.expanded_width_dip,
+            theme.metrics.expanded_height_dip,
+        );
+        assert!(panel.footer_status_text().contains("点击行编辑"));
+        assert!(panel.footer_status_text().contains("右键阅读"));
+
+        // Stream has one saved plain-text line placed above the inline input.
+        assert_eq!(panel.stream_indices.len(), 1);
+        let vp = panel.stream_scroll.viewport;
+        let line_y = vp.top + panel.stream_tops[0] + 4.0;
+        assert!(panel.quick_capture_rect.top > line_y + panel.stream_heights[0] - 1.0);
+        let cx = (vp.left + 30.0) as i32;
+        let cy = line_y as i32;
+
+        // Single click on a saved line opens the editor for that note.
+        let (hit, _) = panel.on_mouse_down(HWND::default(), cx, cy, false, None, (0.0, 0.0), 1.0);
+        assert!(hit);
+        let (_, up) = panel.on_mouse_up(HWND::default(), cx, cy, None, (0.0, 0.0), 1.0);
+        assert_eq!(panel.notes_sub_view(), NotesSubView::Editor);
+        assert!(
+            up.log_event
+                .as_deref()
+                .unwrap_or("")
+                .contains("NOTE_EDIT_OPEN")
+        );
+
+        // Right-click on the saved line opens the lightweight Reader view instead.
+        panel.set_notes_sub_view(NotesSubView::List);
+        panel.layout(
+            theme.metrics.expanded_width_dip,
+            theme.metrics.expanded_height_dip,
+        );
+        let vp = panel.stream_scroll.viewport;
+        let line_y = vp.top + panel.stream_tops[0] + 4.0;
+        let (consumed, rup) =
+            panel.on_right_click((vp.left + 30.0) as i32, line_y as i32, (0.0, 0.0), 1.0);
+        assert!(consumed);
+        assert_eq!(panel.notes_sub_view(), NotesSubView::Reader);
+        assert!(
+            rup.log_event
+                .as_deref()
+                .unwrap_or("")
+                .contains("NOTE_READER_OPEN")
+        );
+    }
+
+    #[test]
     fn reader_checkbox_toggle_and_empty_new_note_discard() {
         let theme = Theme::dark();
-        let mut panel = IslandPanel::new(&theme, false);
+        let mut panel = IslandPanel::new(&theme);
         let notes = vec![Note::new(
             "n1",
             1_797_408_000,
@@ -4835,6 +6409,8 @@ mod tests {
             None,
             1_797_408_010,
         );
+        // Default notes view is now the continuous stream; open Reader explicitly.
+        panel.set_notes_sub_view(NotesSubView::Reader);
         assert_eq!(panel.notes_sub_view(), NotesSubView::Reader);
         assert_eq!(panel.conflicts().len(), 1);
 
@@ -4870,13 +6446,14 @@ mod tests {
         let exit_up = panel.commit_active_editor_on_exit();
         assert!(exit_up.commands.is_empty());
         assert_eq!(exit_up.log_event.as_deref(), Some("NOTE_DRAFT_DISCARDED"));
-        assert_eq!(panel.notes_sub_view(), NotesSubView::Reader);
+        // Exiting the editor returns to the continuous stream.
+        assert_eq!(panel.notes_sub_view(), NotesSubView::List);
     }
 
     #[test]
     fn mail_tab_reader_otp_copy_mark_read_dismiss_and_account_save() {
         let theme = Theme::dark();
-        let mut panel = IslandPanel::new(&theme, false);
+        let mut panel = IslandPanel::new(&theme);
 
         let acc = MailAccountConfig::with_inferred_defaults("demo@163.com");
         panel.apply_mail_accounts(vec![acc.clone()]);
@@ -4957,11 +6534,46 @@ mod tests {
         assert!(panel.active_mail_alerts().is_empty());
         assert_eq!(panel.mail_sub_view(), MailSubView::List);
 
-        // Settings: fill new QQ account form, scroll save button into viewport, and verify SaveMailAccount
+        // Settings: collapsible add form -> step 1 email -> step 2 auth code -> save
         panel.open_settings_mail_section();
+        let add_r = panel.mail_acc_add_btn.rect;
+        let ax = add_r.center_x() as i32;
+        let ay = add_r.center_y() as i32;
+        panel.on_mouse_down(HWND::default(), ax, ay, false, None, (0.0, 0.0), 1.0);
+        let (_, add_up) = panel.on_mouse_up(HWND::default(), ax, ay, None, (0.0, 0.0), 1.0);
+        assert!(panel.mail_form_open);
+        assert_eq!(panel.mail_form_step, 1);
+        assert!(
+            add_up
+                .commands
+                .iter()
+                .any(|c| matches!(c, PanelCommand::RequestWindowActivate))
+        );
+        // Scroll the step-1 form fully into view so its buttons are clickable.
+        let max_scroll = panel.settings_scroll.max_scroll();
+        panel.settings_scroll.set_scroll_immediate(max_scroll);
+        panel.layout_settings_children();
+        // Inline validation: invalid email stays on step 1 with error
+        panel.email_input.set_text("not-an-email");
+        let next_r = panel.mail_acc_next_btn.rect;
+        let nx = next_r.center_x() as i32;
+        let ny = next_r.center_y() as i32;
+        panel.on_mouse_down(HWND::default(), nx, ny, false, None, (0.0, 0.0), 1.0);
+        panel.on_mouse_up(HWND::default(), nx, ny, None, (0.0, 0.0), 1.0);
+        assert_eq!(panel.mail_form_step, 1);
+        assert!(panel.mail_email_error.is_some());
+        // Fix email -> step 2
         panel.email_input.set_text("123456@qq.com");
         panel.imap_host_input.set_text("");
         panel.imap_port_input.set_text("993");
+        let next_r = panel.mail_acc_next_btn.rect;
+        // (same scroll position; step-1 buttons still visible)
+        let nx = next_r.center_x() as i32;
+        let ny = next_r.center_y() as i32;
+        panel.on_mouse_down(HWND::default(), nx, ny, false, None, (0.0, 0.0), 1.0);
+        panel.on_mouse_up(HWND::default(), nx, ny, None, (0.0, 0.0), 1.0);
+        assert_eq!(panel.mail_form_step, 2);
+        assert_eq!(panel.imap_host_input.text(), "imap.qq.com");
         panel.password_input.set_text("QQ-AUTH-SECRET");
         let max_scroll = panel.settings_scroll.max_scroll();
         panel.settings_scroll.set_scroll_immediate(max_scroll);
@@ -4982,14 +6594,15 @@ mod tests {
             }
             other => panic!("expected SaveMailAccount, got {other:?}"),
         }
-        // Password input is cleared immediately after save
+        // Password input is cleared immediately after save and card closes
         assert!(panel.password_input.text().is_empty());
+        assert!(!panel.mail_form_open);
     }
 
     #[test]
     fn settings_m5_autostart_theme_import_browse_and_update_banner() {
         let theme = Theme::dark();
-        let mut panel = IslandPanel::new(&theme, false);
+        let mut panel = IslandPanel::new(&theme);
         panel.open_settings(true);
 
         // 1. Toggle autostart switch -> emits SetAutoStart(true)
@@ -5000,27 +6613,21 @@ mod tests {
         let (_, sw_up) = panel.on_mouse_up(HWND::default(), sx, sy, None, (0.0, 0.0), 1.0);
         assert_eq!(sw_up.commands, vec![PanelCommand::SetAutoStart(true)]);
 
-        // 2. Enter external theme.toml path and click Import TOML -> emits ImportThemeFile
-        panel.theme_file_input.set_text(r"C:\Themes\emerald.toml");
+        // 2. Click Import TOML -> opens the native file picker directly (no path input)
         let toml_r = panel.theme_toml_btn.rect;
         let tx = toml_r.center_x() as i32;
         let ty = toml_r.center_y() as i32;
         panel.on_mouse_down(HWND::default(), tx, ty, false, None, (0.0, 0.0), 1.0);
         let (_, toml_up) = panel.on_mouse_up(HWND::default(), tx, ty, None, (0.0, 0.0), 1.0);
-        assert_eq!(
-            toml_up.commands,
-            vec![PanelCommand::ImportThemeFile(Some(PathBuf::from(
-                r"C:\Themes\emerald.toml"
-            )))]
+        assert_eq!(toml_up.commands, vec![PanelCommand::BrowseThemeFile]);
+        // The removed theme path field must no longer occupy vertical space / be interactive.
+        assert!(
+            panel
+                .status_toast
+                .as_deref()
+                .unwrap_or("")
+                .contains("主题文件")
         );
-
-        // 3. Click Browse theme file -> emits BrowseThemeFile
-        let br_r = panel.theme_browse_btn.rect;
-        let bx = br_r.center_x() as i32;
-        let by = br_r.center_y() as i32;
-        panel.on_mouse_down(HWND::default(), bx, by, false, None, (0.0, 0.0), 1.0);
-        let (_, br_up) = panel.on_mouse_up(HWND::default(), bx, by, None, (0.0, 0.0), 1.0);
-        assert_eq!(br_up.commands, vec![PanelCommand::BrowseThemeFile]);
 
         // 4. Scroll to bottom and click Check for Updates -> emits CheckForUpdates
         let max_scroll = panel.settings_scroll.max_scroll();
@@ -5064,5 +6671,421 @@ mod tests {
         let (_, dis_up) = panel.on_mouse_up(HWND::default(), ix, iy, None, (0.0, 0.0), 1.0);
         assert_eq!(dis_up.commands, vec![PanelCommand::DismissUpdateNotice]);
         assert!(panel.active_update_notice().is_none());
+    }
+
+    #[test]
+    fn stream_enter_appends_lines_in_order_shift_enter_keeps_newline_and_ime_guards() {
+        let theme = Theme::dark();
+        let mut panel = IslandPanel::new(&theme);
+        panel.select_tab(PanelTab::Notes);
+        panel.set_notes_sub_view(NotesSubView::List);
+        // Clicking anywhere in the content frame focuses the inline input.
+        let box_r = panel.notes_box_rect;
+        let qx = box_r.center_x() as i32;
+        let qy = (box_r.bottom - 20.0) as i32;
+        let (hit, _) = panel.on_mouse_down(HWND::default(), qx, qy, false, None, (0.0, 0.0), 1.0);
+        assert!(hit);
+        panel.on_mouse_up(HWND::default(), qx, qy, None, (0.0, 0.0), 1.0);
+        assert_eq!(panel.active_text, ActiveTextTarget::QuickCapture);
+
+        // Shift+Enter inserts a newline instead of submitting.
+        panel.quick_capture_editor.set_text("第一行");
+        assert!(panel.on_key_down(
+            HWND::default(),
+            0x0D,
+            KeyModifiers {
+                shift: true,
+                ..Default::default()
+            },
+            None,
+            (0.0, 0.0),
+            1.0
+        ));
+        assert_eq!(panel.quick_capture_editor.text(), "第一行\n");
+        assert!(panel.notes.is_empty());
+        assert!(panel.take_pending_update().commands.is_empty());
+
+        // IME composing: Enter must not submit while composing.
+        panel.quick_capture_editor.set_text("nihao");
+        panel
+            .quick_capture_editor
+            .buffer_mut()
+            .update_composition("ni hao".to_string(), 6, &[]);
+        assert!(panel.quick_capture_editor.is_composing());
+        assert!(!panel.on_key_down(
+            HWND::default(),
+            0x0D,
+            KeyModifiers::default(),
+            None,
+            (0.0, 0.0),
+            1.0
+        ));
+        assert!(panel.notes.is_empty());
+        panel.quick_capture_editor.buffer_mut().clear_composition();
+        panel.quick_capture_editor.set_text("");
+
+        // Enter saves immediately and clears; the note stays in the stream at the end.
+        panel.quick_capture_editor.set_text("买牛奶");
+        let handled = panel.on_key_down(
+            HWND::default(),
+            0x0D,
+            KeyModifiers::default(),
+            None,
+            (0.0, 0.0),
+            1.0,
+        );
+        assert!(handled);
+        let up = panel.take_pending_update();
+        assert!(
+            up.commands.iter().any(
+                |c| matches!(c, PanelCommand::SaveNote { body, category, .. } if body == "买牛奶" && category == "默认")
+            ),
+            "commands: {:?}",
+            up.commands
+        );
+        assert!(panel.quick_capture_editor.text().is_empty());
+        assert_eq!(panel.notes.len(), 1);
+        assert_eq!(panel.notes[0].category, "默认");
+        assert_eq!(panel.stream_indices.len(), 1);
+        assert_eq!(panel.stream_indices[0], 0);
+
+        // Continuous second note without leaving the input: appended after the first.
+        panel.quick_capture_editor.set_text("下午三点同步进度");
+        assert!(panel.on_key_down(
+            HWND::default(),
+            0x0D,
+            KeyModifiers::default(),
+            None,
+            (0.0, 0.0),
+            1.0
+        ));
+        let up2 = panel.take_pending_update();
+        assert!(
+            up2.commands
+                .iter()
+                .any(|c| matches!(c, PanelCommand::SaveNote { .. }))
+        );
+        assert_eq!(panel.notes.len(), 2);
+        assert!(panel.quick_capture_editor.text().is_empty());
+        assert_eq!(panel.stream_indices.len(), 2);
+        assert_eq!(panel.notes[panel.stream_indices[0]].body, "买牛奶");
+        assert_eq!(
+            panel.notes[panel.stream_indices[1]].body,
+            "下午三点同步进度"
+        );
+        // Input sits directly below the last saved line in the stream.
+        assert!(panel.stream_editor_top > panel.stream_tops[1]);
+        assert!(panel.stream_editor_top >= panel.stream_tops[1] + panel.stream_heights[1] - 0.01);
+    }
+
+    #[test]
+    fn category_tabs_add_switch_rename_delete_and_filter_notes() {
+        let theme = Theme::dark();
+        let mut panel = IslandPanel::new(&theme);
+        panel.select_tab(PanelTab::Notes);
+        panel.set_notes_sub_view(NotesSubView::List);
+        panel.apply_notes_snapshot(
+            vec![
+                Note::with_category("d1", 100, "# 默认便签", "默认"),
+                Note::with_category("w1", 101, "# 工作便签", "工作"),
+            ],
+            Vec::new(),
+            PathBuf::from("D:\\Notes"),
+            0,
+            None,
+            200,
+        );
+        assert!(panel.tab_bar.categories.iter().any(|c| c == "工作"));
+        assert_eq!(panel.tab_bar.active_category_name(), "默认");
+        assert_eq!(panel.stream_indices.len(), 1);
+        assert_eq!(panel.notes[panel.stream_indices[0]].id, "d1");
+
+        // Switch to 工作 category via browser tab click
+        let work_r = panel.tab_bar.category_rect(1).unwrap();
+        let wx = work_r.center_x() as i32;
+        let wy = work_r.center_y() as i32;
+        panel.on_mouse_down(HWND::default(), wx, wy, false, None, (0.0, 0.0), 1.0);
+        let (_, sw) = panel.on_mouse_up(HWND::default(), wx, wy, None, (0.0, 0.0), 1.0);
+        assert!(
+            sw.log_event
+                .as_deref()
+                .unwrap_or("")
+                .contains("CATEGORY_SELECTED")
+        );
+        assert_eq!(panel.tab_bar.active_category_name(), "工作");
+        assert_eq!(panel.stream_indices.len(), 1);
+        assert_eq!(panel.notes[panel.stream_indices[0]].id, "w1");
+
+        // Add "生活" inline category via + then Enter
+        let add_r = panel.tab_bar.add_category_rect();
+        let ax = add_r.center_x() as i32;
+        let ay = add_r.center_y() as i32;
+        panel.on_mouse_down(HWND::default(), ax, ay, false, None, (0.0, 0.0), 1.0);
+        panel.on_mouse_up(HWND::default(), ax, ay, None, (0.0, 0.0), 1.0);
+        assert!(matches!(
+            panel.category_edit_mode,
+            Some(CategoryEditMode::Adding)
+        ));
+        panel.category_input.set_text("生活");
+        assert!(panel.on_key_down(
+            HWND::default(),
+            0x0D,
+            KeyModifiers::default(),
+            None,
+            (0.0, 0.0),
+            1.0
+        ));
+        let add_up = panel.take_pending_update();
+        assert!(
+            add_up
+                .log_event
+                .as_deref()
+                .unwrap_or("")
+                .contains("CATEGORY_ADDED")
+        );
+        assert!(panel.tab_bar.categories.iter().any(|c| c == "生活"));
+        assert_eq!(panel.tab_bar.active_category_name(), "生活");
+        assert!(panel.stream_indices.is_empty());
+
+        // Right-click 工作 -> rename to 项目
+        let work_idx = panel
+            .tab_bar
+            .categories
+            .iter()
+            .position(|c| c == "工作")
+            .unwrap();
+        let wr = panel.tab_bar.category_rect(work_idx).unwrap();
+        let (consumed, _) =
+            panel.on_right_click(wr.center_x() as i32, wr.center_y() as i32, (0.0, 0.0), 1.0);
+        assert!(consumed);
+        assert_eq!(panel.category_menu_open, Some(work_idx));
+        let ren_r = panel.category_menu_rename_rect;
+        let rx = ren_r.center_x() as i32;
+        let ry = ren_r.center_y() as i32;
+        panel.on_mouse_down(HWND::default(), rx, ry, false, None, (0.0, 0.0), 1.0);
+        panel.on_mouse_up(HWND::default(), rx, ry, None, (0.0, 0.0), 1.0);
+        assert!(matches!(
+            panel.category_edit_mode,
+            Some(CategoryEditMode::Renaming(_))
+        ));
+        panel.category_input.set_text("项目");
+        assert!(panel.on_key_down(
+            HWND::default(),
+            0x0D,
+            KeyModifiers::default(),
+            None,
+            (0.0, 0.0),
+            1.0
+        ));
+        let ren_up = panel.take_pending_update();
+        assert!(ren_up.commands.iter().any(|c| matches!(
+            c,
+            PanelCommand::RenameNoteCategory { from, to } if from == "工作" && to == "项目"
+        )));
+        assert!(panel.tab_bar.categories.iter().any(|c| c == "项目"));
+        assert_eq!(
+            panel.notes.iter().find(|n| n.id == "w1").unwrap().category,
+            "项目"
+        );
+
+        // Right-click 项目 -> delete -> notes fall back to 默认
+        let proj_idx = panel
+            .tab_bar
+            .categories
+            .iter()
+            .position(|c| c == "项目")
+            .unwrap();
+        let pr = panel.tab_bar.category_rect(proj_idx).unwrap();
+        let (consumed, _) =
+            panel.on_right_click(pr.center_x() as i32, pr.center_y() as i32, (0.0, 0.0), 1.0);
+        assert!(consumed);
+        let del_r = panel.category_menu_delete_rect;
+        let dx = del_r.center_x() as i32;
+        let dy = del_r.center_y() as i32;
+        panel.on_mouse_down(HWND::default(), dx, dy, false, None, (0.0, 0.0), 1.0);
+        let (_, del_up) = panel.on_mouse_up(HWND::default(), dx, dy, None, (0.0, 0.0), 1.0);
+        assert!(del_up.commands.iter().any(|c| matches!(
+            c,
+            PanelCommand::DeleteNoteCategory { name } if name == "项目"
+        )));
+        assert!(!panel.tab_bar.categories.iter().any(|c| c == "项目"));
+        assert_eq!(
+            panel.notes.iter().find(|n| n.id == "w1").unwrap().category,
+            "默认"
+        );
+    }
+
+    #[test]
+    fn category_hover_close_button_deletes_and_moves_notes_to_default() {
+        let theme = Theme::dark();
+        let mut panel = IslandPanel::new(&theme);
+        panel.select_tab(PanelTab::Notes);
+        panel.set_notes_sub_view(NotesSubView::List);
+        panel.apply_notes_snapshot(
+            vec![
+                Note::with_category("d1", 100, "# 默认便签", "默认"),
+                Note::with_category("w1", 101, "# 工作便签", "工作"),
+            ],
+            Vec::new(),
+            PathBuf::from("D:\\Notes"),
+            0,
+            None,
+            200,
+        );
+        let work_idx = panel
+            .tab_bar
+            .categories
+            .iter()
+            .position(|c| c == "工作")
+            .unwrap();
+        assert!(panel.tab_bar.category_close_rect(0).is_none());
+        let close = panel.tab_bar.category_close_rect(work_idx).unwrap();
+        let cx = close.center_x() as i32;
+        let cy = close.center_y() as i32;
+        panel.on_mouse_move(HWND::default(), cx, cy, None, (0.0, 0.0), 1.0);
+        let (hit, _) = panel.on_mouse_down(HWND::default(), cx, cy, false, None, (0.0, 0.0), 1.0);
+        assert!(hit);
+        let (_, up) = panel.on_mouse_up(HWND::default(), cx, cy, None, (0.0, 0.0), 1.0);
+        assert!(up.commands.iter().any(|c| matches!(
+            c,
+            PanelCommand::DeleteNoteCategory { name } if name == "工作"
+        )));
+        assert!(!panel.tab_bar.categories.iter().any(|c| c == "工作"));
+        assert_eq!(
+            panel.notes.iter().find(|n| n.id == "w1").unwrap().category,
+            "默认"
+        );
+        assert_eq!(panel.stream_indices.len(), 2);
+        assert!(
+            panel
+                .status_toast
+                .as_deref()
+                .unwrap_or("")
+                .contains("已归入默认")
+        );
+    }
+
+    #[test]
+    fn editor_ctrl_s_saves_in_place_and_footer_hint_is_clear() {
+        let theme = Theme::dark();
+        let mut panel = IslandPanel::new(&theme);
+        panel.apply_notes_snapshot(
+            vec![Note::new("n1", 100, "# 原始便签")],
+            Vec::new(),
+            PathBuf::from("D:\\Notes"),
+            0,
+            Some("n1".to_string()),
+            200,
+        );
+        panel.open_note_for_edit(HWND::default(), 0, None, (0.0, 0.0), 1.0);
+        assert_eq!(panel.notes_sub_view(), NotesSubView::Editor);
+        panel.note_editor.set_text("# 修改后的便签\n- [ ] 新任务");
+        let handled = panel.on_key_down(
+            HWND::default(),
+            0x53,
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            None,
+            (0.0, 0.0),
+            1.0,
+        );
+        assert!(handled);
+        let up = panel.take_pending_update();
+        assert_eq!(
+            up.log_event
+                .as_deref()
+                .map(|s| s.contains("NOTE_SAVED_CTRL_S")),
+            Some(true)
+        );
+        assert!(up.commands.iter().any(|c| matches!(
+            c,
+            PanelCommand::SaveNote { id: Some(id), body, category }
+                if id == "n1" && body.contains("新任务") && category == "默认"
+        )));
+        assert_eq!(panel.notes_sub_view(), NotesSubView::Editor);
+        assert!(panel.notes[0].body.contains("新任务"));
+        assert_eq!(
+            panel.footer_status_text(),
+            "Ctrl+S 保存 · Esc 保存并收起 · Ctrl+Z 撤销"
+        );
+        // Second Ctrl+S with no further edits is a no-op (no duplicate save).
+        assert!(panel.on_key_down(
+            HWND::default(),
+            0x53,
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            None,
+            (0.0, 0.0),
+            1.0
+        ));
+        let up2 = panel.take_pending_update();
+        assert!(up2.commands.is_empty());
+    }
+
+    #[test]
+    fn settings_changes_autosave_and_show_toast() {
+        let theme = Theme::dark();
+        let mut panel = IslandPanel::new(&theme);
+        panel.open_settings(true);
+        panel.notes_dir_input.set_text(r"D:\\Notes2");
+        let up = panel.commit_pending_settings();
+        assert!(
+            up.commands.iter().any(
+                |c| matches!(c, PanelCommand::UpdateNotesDir(Some(p)) if p.ends_with("Notes2"))
+            )
+        );
+        assert!(panel.status_toast.as_deref().unwrap_or("").contains("自动"));
+        // Second commit with unchanged text emits nothing.
+        assert!(panel.commit_pending_settings().commands.is_empty());
+
+        panel.hotkey_new_input.set_text("Ctrl+Alt+M");
+        let up3 = panel.commit_pending_settings();
+        assert!(
+            up3.commands
+                .iter()
+                .any(|c| matches!(c, PanelCommand::UpdateHotkeys(_)))
+        );
+        assert!(panel.status_toast.as_deref().unwrap_or("").contains("自动"));
+    }
+
+    #[test]
+    fn mail_open_preference_switch_autosaves_when_editing_account() {
+        let theme = Theme::dark();
+        let mut panel = IslandPanel::new(&theme);
+        let acc = MailAccountConfig::with_inferred_defaults("demo@163.com");
+        panel.apply_mail_accounts(vec![acc.clone()]);
+        panel.load_mail_account_into_form(&acc.id);
+        panel.open_settings_mail_section();
+        panel.mail_form_open = true;
+        panel.mail_form_step = 2;
+        panel.layout_settings_children();
+        let max_scroll = panel.settings_scroll.max_scroll();
+        panel.settings_scroll.set_scroll_immediate(max_scroll);
+        panel.layout_settings_children();
+        let sw_r = panel.switch_mail_open_client.row_rect;
+        let sx = (sw_r.right - 16.0) as i32;
+        let sy = sw_r.center_y() as i32;
+        panel.on_mouse_down(HWND::default(), sx, sy, false, None, (0.0, 0.0), 1.0);
+        let (_, up) = panel.on_mouse_up(HWND::default(), sx, sy, None, (0.0, 0.0), 1.0);
+        assert!(
+            up.commands.iter().any(|c| matches!(
+                c,
+                PanelCommand::SetMailOpenPreference { account_id, use_client }
+                    if account_id == &acc.id && *use_client
+            )),
+            "commands: {:?}",
+            up.commands
+        );
+        assert!(
+            panel
+                .status_toast
+                .as_deref()
+                .unwrap_or("")
+                .contains("自动保存")
+        );
     }
 }

@@ -14,6 +14,8 @@ pub const NOTES_FILE_NAME: &str = "notes.md";
 pub const DELETED_FILE_NAME: &str = "已删除.md";
 pub const BACKUPS_DIR_NAME: &str = "backups";
 pub const MAX_DAILY_BACKUPS: usize = 7;
+/// Default category that also receives all legacy notes without a category field.
+pub const DEFAULT_CATEGORY: &str = "默认";
 
 static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -23,6 +25,8 @@ pub struct Note {
     pub id: String,
     pub updated_unix: i64,
     pub body: String,
+    /// Note category/tag used by the browser-style tab bar. Legacy notes default to 默认.
+    pub category: String,
 }
 
 impl Note {
@@ -31,6 +35,26 @@ impl Note {
             id: id.into(),
             updated_unix,
             body: normalize_newlines(&body.into()),
+            category: DEFAULT_CATEGORY.to_string(),
+        }
+    }
+
+    pub fn with_category(
+        id: impl Into<String>,
+        updated_unix: i64,
+        body: impl Into<String>,
+        category: impl Into<String>,
+    ) -> Self {
+        let mut note = Self::new(id, updated_unix, body);
+        note.category = normalize_category(&category.into());
+        note
+    }
+
+    pub fn category_label(&self) -> &str {
+        if self.category.trim().is_empty() {
+            DEFAULT_CATEGORY
+        } else {
+            self.category.as_str()
         }
     }
 
@@ -71,8 +95,12 @@ impl Note {
     /// Concise single-line preview derived from the body (preferring the line after title).
     pub fn preview(&self) -> String {
         let mut non_empty = self.body.lines().map(str::trim).filter(|l| !l.is_empty());
-        let first = non_empty.next().unwrap_or("");
-        let second = non_empty.next().unwrap_or(first);
+        if non_empty.next().is_none() {
+            return "空便签".to_string();
+        }
+        let Some(second) = non_empty.next() else {
+            return "单行便签 · 单击进入编辑".to_string();
+        };
         let cleaned = second.trim();
         if cleaned.is_empty() {
             "空便签".to_string()
@@ -179,7 +207,21 @@ impl NotesStore {
         body: &str,
         now_unix: i64,
     ) -> io::Result<Option<String>> {
+        self.upsert_note_in_category(notes, id, body, DEFAULT_CATEGORY, now_unix)
+    }
+
+    /// Category-aware variant of [`Self::upsert_note`]. Existing notes keep their
+    /// category when edited; new notes are placed into `category`.
+    pub fn upsert_note_in_category(
+        &self,
+        notes: &mut Vec<Note>,
+        id: Option<&str>,
+        body: &str,
+        category: &str,
+        now_unix: i64,
+    ) -> io::Result<Option<String>> {
         let normalized = normalize_newlines(body);
+        let category = normalize_category(category);
         match id {
             None => {
                 if Note::is_empty_draft(&normalized) {
@@ -190,6 +232,7 @@ impl NotesStore {
                     id: new_id.clone(),
                     updated_unix: now_unix,
                     body: normalized.trim_end_matches('\n').to_string(),
+                    category,
                 });
                 self.save_notes(notes, now_unix)?;
                 Ok(Some(new_id))
@@ -216,12 +259,66 @@ impl NotesStore {
                         id: target_id.to_string(),
                         updated_unix: now_unix,
                         body: cleaned,
+                        category,
                     });
                     self.save_notes(notes, now_unix)?;
                     Ok(Some(target_id.to_string()))
                 }
             }
         }
+    }
+
+    /// Rename `from` category to `to` across all notes and persist once.
+    /// The default category cannot be renamed; returns the number of notes moved.
+    pub fn rename_category(
+        &self,
+        notes: &mut [Note],
+        from: &str,
+        to: &str,
+        now_unix: i64,
+    ) -> io::Result<usize> {
+        let from = normalize_category(from);
+        let to = normalize_category(to);
+        if from == to || from == DEFAULT_CATEGORY {
+            return Ok(0);
+        }
+        let mut moved = 0usize;
+        for note in notes.iter_mut() {
+            if normalize_category(note.category_label()) == from {
+                note.category = to.clone();
+                note.updated_unix = now_unix;
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            self.save_notes(notes, now_unix)?;
+        }
+        Ok(moved)
+    }
+
+    /// Delete `name` category by moving its notes back into the default category.
+    pub fn delete_category(
+        &self,
+        notes: &mut [Note],
+        name: &str,
+        now_unix: i64,
+    ) -> io::Result<usize> {
+        let name = normalize_category(name);
+        if name == DEFAULT_CATEGORY {
+            return Ok(0);
+        }
+        let mut moved = 0usize;
+        for note in notes.iter_mut() {
+            if normalize_category(note.category_label()) == name {
+                note.category = DEFAULT_CATEGORY.to_string();
+                note.updated_unix = now_unix;
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            self.save_notes(notes, now_unix)?;
+        }
+        Ok(moved)
     }
 
     /// Toggle the `task_index`-th checkbox in note `note_id` and persist immediately.
@@ -358,21 +455,22 @@ pub fn parse_notes_md(content: &str) -> Vec<Note> {
     }
 
     let mut notes: Vec<Note> = Vec::new();
-    let mut current_header: Option<(String, i64)> = None;
+    let mut current_header: Option<(String, i64, String)> = None;
     let mut body_lines: Vec<&str> = Vec::new();
     let mut legacy_counter = 0usize;
 
-    let flush_note = |header: Option<(String, i64)>,
+    let flush_note = |header: Option<(String, i64, String)>,
                       lines: &mut Vec<&str>,
                       notes: &mut Vec<Note>,
                       legacy_counter: &mut usize| {
         let joined = trim_delimiter_blank_lines(lines);
         lines.clear();
-        if let Some((id, updated_unix)) = header {
+        if let Some((id, updated_unix, category)) = header {
             notes.push(Note {
                 id,
                 updated_unix,
                 body: joined,
+                category: normalize_category(&category),
             });
         } else if !joined.trim().is_empty() {
             *legacy_counter += 1;
@@ -380,19 +478,20 @@ pub fn parse_notes_md(content: &str) -> Vec<Note> {
                 id: format!("legacy-{}", *legacy_counter),
                 updated_unix: 0,
                 body: joined,
+                category: DEFAULT_CATEGORY.to_string(),
             });
         }
     };
 
     for line in trimmed_bom.lines() {
-        if let Some((id, updated_unix)) = parse_note_header_line(line) {
+        if let Some((id, updated_unix, category)) = parse_note_header_line(line) {
             flush_note(
                 current_header.take(),
                 &mut body_lines,
                 &mut notes,
                 &mut legacy_counter,
             );
-            current_header = Some((id, updated_unix));
+            current_header = Some((id, updated_unix, category));
         } else {
             body_lines.push(line);
         }
@@ -422,11 +521,21 @@ pub fn serialize_notes_md(notes: &[Note]) -> String {
             out.push('\n');
         }
         let updated_iso = format_iso8601_utc(note.updated_unix);
-        out.push_str(&format!(
-            "<!-- note id={} updated={} -->\n",
-            sanitize_header_id(&note.id),
-            updated_iso
-        ));
+        let category = normalize_category(note.category_label());
+        if category == DEFAULT_CATEGORY {
+            out.push_str(&format!(
+                "<!-- note id={} updated={} -->\n",
+                sanitize_header_id(&note.id),
+                updated_iso
+            ));
+        } else {
+            out.push_str(&format!(
+                "<!-- note id={} updated={} category={} -->\n",
+                sanitize_header_id(&note.id),
+                updated_iso,
+                encode_header_category(&category)
+            ));
+        }
         let body = normalize_newlines(&note.body);
         let body = body.trim_end_matches('\n');
         if !body.is_empty() {
@@ -443,12 +552,23 @@ pub fn serialize_deleted_note_entry(note: &Note, deleted_unix: i64) -> String {
     let deleted_iso = format_iso8601_utc(deleted_unix);
     let body = normalize_newlines(&note.body);
     let body = body.trim_end_matches('\n');
-    let mut out = format!(
-        "<!-- note id={} updated={} deleted={} -->\n",
-        sanitize_header_id(&note.id),
-        updated_iso,
-        deleted_iso
-    );
+    let category = normalize_category(note.category_label());
+    let mut out = if category == DEFAULT_CATEGORY {
+        format!(
+            "<!-- note id={} updated={} deleted={} -->\n",
+            sanitize_header_id(&note.id),
+            updated_iso,
+            deleted_iso
+        )
+    } else {
+        format!(
+            "<!-- note id={} updated={} deleted={} category={} -->\n",
+            sanitize_header_id(&note.id),
+            updated_iso,
+            deleted_iso,
+            encode_header_category(&category)
+        )
+    };
     if !body.is_empty() {
         out.push_str(body);
         out.push('\n');
@@ -600,7 +720,7 @@ fn is_yyyy_mm_dd(s: &str) -> bool {
         && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
-fn parse_note_header_line(line: &str) -> Option<(String, i64)> {
+fn parse_note_header_line(line: &str) -> Option<(String, i64, String)> {
     let trimmed = line.trim();
     let inner = trimmed.strip_prefix("<!--")?.strip_suffix("-->")?.trim();
     let rest = inner.strip_prefix("note")?;
@@ -610,6 +730,7 @@ fn parse_note_header_line(line: &str) -> Option<(String, i64)> {
 
     let mut id: Option<String> = None;
     let mut updated: Option<i64> = None;
+    let mut category = DEFAULT_CATEGORY.to_string();
 
     for token in rest.split_whitespace() {
         let Some((k, v)) = token.split_once('=') else {
@@ -619,13 +740,67 @@ fn parse_note_header_line(line: &str) -> Option<(String, i64)> {
         match k {
             "id" if !clean_v.is_empty() => id = Some(clean_v.to_string()),
             "updated" => updated = parse_timestamp(clean_v),
+            "category" if !clean_v.is_empty() => {
+                category = normalize_category(&decode_header_category(clean_v));
+            }
             _ => {}
         }
     }
 
     let id = id?;
     let updated_unix = updated.unwrap_or(0);
-    Some((id, updated_unix))
+    Some((id, updated_unix, category))
+}
+
+/// Normalize category names: trim whitespace, cap at 12 chars, empty -> 默认.
+pub fn normalize_category(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_CATEGORY.to_string();
+    }
+    let capped: String = trimmed.chars().take(12).collect();
+    if capped == DEFAULT_CATEGORY {
+        DEFAULT_CATEGORY.to_string()
+    } else {
+        capped
+    }
+}
+
+fn encode_header_category(category: &str) -> String {
+    let mut out = String::new();
+    for ch in category.chars() {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in ch.encode_utf8(&mut buf).as_bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn decode_header_category(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
 fn trim_delimiter_blank_lines(lines: &[&str]) -> String {
@@ -950,6 +1125,94 @@ Unix 时间戳格式兼容
         let reloaded = store.load_notes().unwrap();
         assert_eq!(reloaded[0].id, "legacy-1");
         assert_eq!(reloaded[1].id, "n1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_notes_default_to_default_category_and_migrate_on_write() {
+        let raw = "\
+手动无头便签正文
+
+<!-- note id=old-1 updated=2026-12-14T08:00:00Z -->
+# 旧便签
+- [ ] 旧任务
+";
+        let notes = parse_notes_md(raw);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].category_label(), DEFAULT_CATEGORY);
+        assert_eq!(notes[1].category_label(), DEFAULT_CATEGORY);
+
+        // Writing back keeps body/id/timestamp intact and omits category for default.
+        let serialized = serialize_notes_md(&notes);
+        assert!(!serialized.contains("category="));
+        let reparsed = parse_notes_md(&serialized);
+        assert_eq!(reparsed.len(), 2);
+        assert!(reparsed.iter().any(|n| n.id == "old-1"));
+        assert!(reparsed.iter().all(|n| n.category == DEFAULT_CATEGORY));
+    }
+
+    #[test]
+    fn category_roundtrip_rename_delete_and_toggle_preserve_data() {
+        let dir = unique_temp_dir("categories");
+        let store = NotesStore::new(&dir);
+        let mut notes = Vec::new();
+        let id1 = store
+            .upsert_note_in_category(&mut notes, None, "# 工作笔记\n- [ ] 任务", "工作", 100)
+            .unwrap()
+            .unwrap();
+        let id2 = store
+            .upsert_note_in_category(&mut notes, None, "# 灵感", "我的 灵感", 101)
+            .unwrap()
+            .unwrap();
+        let id3 = store
+            .upsert_note_in_category(&mut notes, None, "# 默认便签", DEFAULT_CATEGORY, 102)
+            .unwrap()
+            .unwrap();
+
+        let reloaded = store.load_notes().unwrap();
+        assert_eq!(reloaded.len(), 3);
+        let r1 = reloaded.iter().find(|n| n.id == id1).unwrap();
+        let r2 = reloaded.iter().find(|n| n.id == id2).unwrap();
+        let r3 = reloaded.iter().find(|n| n.id == id3).unwrap();
+        assert_eq!(r1.category, "工作");
+        assert_eq!(r2.category, "我的 灵感");
+        assert_eq!(r3.category, DEFAULT_CATEGORY);
+
+        // Renaming a category updates all notes and persists.
+        let moved = store
+            .rename_category(&mut notes, "工作", "项目", 200)
+            .unwrap();
+        assert_eq!(moved, 1);
+        let reloaded = store.load_notes().unwrap();
+        assert_eq!(
+            reloaded.iter().find(|n| n.id == id1).unwrap().category,
+            "项目"
+        );
+
+        // Deleting a category moves notes back to 默认 instead of losing them.
+        let moved = store.delete_category(&mut notes, "我的 灵感", 201).unwrap();
+        assert_eq!(moved, 1);
+        let reloaded = store.load_notes().unwrap();
+        assert_eq!(
+            reloaded.iter().find(|n| n.id == id2).unwrap().category,
+            DEFAULT_CATEGORY
+        );
+        assert_eq!(reloaded.len(), 3);
+
+        // Default category cannot be renamed or deleted.
+        assert_eq!(
+            store
+                .rename_category(&mut notes, DEFAULT_CATEGORY, "其它", 202)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .delete_category(&mut notes, DEFAULT_CATEGORY, 203)
+                .unwrap(),
+            0
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

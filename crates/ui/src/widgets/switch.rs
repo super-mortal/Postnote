@@ -4,12 +4,15 @@
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
-use crate::draw::{TextAlign, draw_text, fill_circle, fill_rounded_rect, stroke_rounded_rect};
+use crate::color::Color;
+use crate::draw::{
+    TextAlign, draw_text, fill_circle, fill_rounded_rect, stroke_rounded_rect, stroke_top_highlight,
+};
 use crate::geometry::{PointDip, RectDip};
 use crate::theme::Theme;
 
-const SWITCH_W: f32 = 38.0;
-const SWITCH_H: f32 = 20.0;
+const SWITCH_W: f32 = 34.0;
+const SWITCH_H: f32 = 19.0;
 
 #[derive(Debug, Clone)]
 pub struct Switch {
@@ -238,6 +241,14 @@ impl Switch {
                 theme.surface.input_border,
                 1.0,
             )?;
+        }
+        if !self.disabled {
+            let highlight = if self.checked {
+                Color::from_rgb8_alpha(255, 255, 255, 0.22)
+            } else {
+                theme.surface.card_highlight
+            };
+            stroke_top_highlight(dc, track, radius, highlight)?;
         }
 
         // Circular thumb

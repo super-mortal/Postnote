@@ -9,16 +9,16 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP,
-    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_HIT_TEST_METRICS,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
+    IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows_core::{IUnknown, Interface, w};
 use windows_numerics::Vector2;
 
 use crate::draw::{
-    IconKind, TextAlign, draw_icon, draw_line, draw_text, fill_circle, fill_rounded_rect,
-    stroke_rounded_rect,
+    IconKind, TextAlign, create_text_format, draw_icon, draw_line, draw_text, fill_circle,
+    fill_rounded_rect, stroke_rounded_rect, stroke_top_highlight,
 };
 use crate::geometry::{PointDip, RectDip};
 use crate::theme::Theme;
@@ -406,14 +406,16 @@ impl MarkdownView {
         }
 
         // Subtle glass container background for the reading card
-        fill_rounded_rect(dc, vp, theme.metrics.card_radius_dip, theme.surface.card_bg)?;
+        let vp_r = theme.metrics.card_radius_dip;
+        fill_rounded_rect(dc, vp, vp_r, theme.surface.card_bg)?;
         stroke_rounded_rect(
             dc,
             vp.inset(0.5, 0.5),
-            (theme.metrics.card_radius_dip - 0.5).max(0.0),
+            (vp_r - 0.5).max(0.0),
             theme.surface.card_border,
             1.0,
         )?;
+        stroke_top_highlight(dc, vp, vp_r, theme.surface.card_highlight)?;
 
         let content_w = (vp.width() - INNER_PAD_X * 2.0 - 10.0).max(120.0);
         if self.layout_dirty || (self.last_layout_width - content_w).abs() > 0.5 {
@@ -972,23 +974,16 @@ fn create_reading_format(
     font_size: f32,
     semi_bold: bool,
 ) -> windows_core::Result<IDWriteTextFormat> {
-    unsafe {
-        let fmt = dwrite.CreateTextFormat(
-            w!("Microsoft YaHei UI"),
-            None,
-            if semi_bold {
-                DWRITE_FONT_WEIGHT_SEMI_BOLD
-            } else {
-                DWRITE_FONT_WEIGHT_NORMAL
-            },
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            font_size,
-            w!("zh-CN"),
-        )?;
-        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-        Ok(fmt)
-    }
+    // Share the Mist Porcelain UI font role (Segoe UI Variable Text with
+    // Microsoft YaHei UI fallback) so reading and chrome speak the same voice.
+    create_text_format(
+        dwrite,
+        font_size,
+        semi_bold,
+        TextAlign::Leading,
+        false,
+        false,
+    )
 }
 
 fn layout_height(layout: &IDWriteTextLayout, min_h: f32) -> f32 {

@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use crate::{
-    DEFAULT_UPDATE_REPO, IslandPlacement, MailAccountConfig, MailOpenPreference,
+    DEFAULT_UPDATE_REPO, DockEdge, IslandPlacement, MailAccountConfig, MailOpenPreference,
     sanitize_account_id,
 };
 
@@ -191,8 +191,6 @@ pub struct AppConfig {
     pub collapse_delay_ms: u32,
     /// Keep expanded panel locked open while editing notes or inputs.
     pub edit_lock: bool,
-    /// Show secondary multi-activity split bubble next to the idle pill.
-    pub split_bubble: bool,
     /// Launch Postnote automatically when signing into Windows (`HKCU\...\Run`).
     pub auto_start: bool,
     /// Built-in theme mode (`dark` / `light`).
@@ -218,7 +216,6 @@ impl Default for AppConfig {
             placement: IslandPlacement::default(),
             collapse_delay_ms: 420,
             edit_lock: true,
-            split_bubble: false,
             auto_start: false,
             theme_mode: ThemePreference::Dark,
             theme_file: None,
@@ -269,11 +266,10 @@ impl AppConfig {
 auto_start = {}\n\
 \n\
 [island]\n\
-x_ratio = {:.4}\n\
-y_ratio = {:.4}\n\
+edge = \"{}\"\n\
+along_ratio = {:.4}\n\
 collapse_delay_ms = {}\n\
 edit_lock = {}\n\
-split_bubble = {}\n\
 \n\
 [theme]\n\
 mode = \"{}\"\n\
@@ -291,11 +287,10 @@ auto_check = {}\n\
 last_check_unix = {}\n\
 repo = \"{}\"\n",
             self.auto_start,
-            self.placement.x_ratio,
-            self.placement.y_ratio,
+            self.placement.edge.as_str(),
+            self.placement.along_ratio,
             self.collapse_delay_ms,
             self.edit_lock,
-            self.split_bubble,
             self.theme_mode.as_str(),
             theme_file_str,
             notes_dir_str,
@@ -334,6 +329,9 @@ enabled = {}\n",
         let mut cfg = Self::default();
         let mut section = String::new();
         let mut current_mail: Option<MailAccountConfig> = None;
+        let mut has_dock_keys = false;
+        let mut legacy_x: Option<f32> = None;
+        let mut legacy_y: Option<f32> = None;
 
         let flush_mail = |cur: &mut Option<MailAccountConfig>,
                           list: &mut Vec<MailAccountConfig>| {
@@ -447,18 +445,32 @@ enabled = {}\n",
                         cfg.auto_start = b;
                     }
                 }
+                "island.edge" => {
+                    if let Some(s) = unescape_toml_str(val) {
+                        cfg.placement.edge = DockEdge::from_str_lossy(&s);
+                        has_dock_keys = true;
+                    }
+                }
+                "island.along_ratio" => {
+                    if let Ok(v) = val.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        cfg.placement.along_ratio = v.clamp(0.0, 1.0);
+                        has_dock_keys = true;
+                    }
+                }
                 "island.x_ratio" => {
                     if let Ok(v) = val.parse::<f32>()
                         && v.is_finite()
                     {
-                        cfg.placement.x_ratio = v.clamp(0.0, 1.0);
+                        legacy_x = Some(v.clamp(0.0, 1.0));
                     }
                 }
                 "island.y_ratio" => {
                     if let Ok(v) = val.parse::<f32>()
                         && v.is_finite()
                     {
-                        cfg.placement.y_ratio = v.clamp(0.0, 1.0);
+                        legacy_y = Some(v.clamp(0.0, 1.0));
                     }
                 }
                 "island.collapse_delay_ms" => {
@@ -469,11 +481,6 @@ enabled = {}\n",
                 "island.edit_lock" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.edit_lock = b;
-                    }
-                }
-                "island.split_bubble" => {
-                    if let Ok(b) = val.parse::<bool>() {
-                        cfg.split_bubble = b;
                     }
                 }
                 "theme.mode" => {
@@ -539,6 +546,9 @@ enabled = {}\n",
             }
         }
         flush_mail(&mut current_mail, &mut cfg.mail_accounts);
+        if !has_dock_keys && (legacy_x.is_some() || legacy_y.is_some()) {
+            cfg.placement.legacy_free = Some((legacy_x.unwrap_or(0.5), legacy_y.unwrap_or(0.0)));
+        }
         cfg
     }
 }
@@ -702,7 +712,6 @@ mod tests {
         let cfg = AppConfig {
             auto_start: true,
             edit_lock: false,
-            split_bubble: true,
             theme_mode: ThemePreference::Light,
             theme_file: Some(PathBuf::from(r"C:\Themes\my-theme.toml")),
             notes_dir: Some(PathBuf::from(r"D:\OneDrive\Postnote")),
@@ -711,8 +720,8 @@ mod tests {
                 toggle_island: HotkeyBinding::parse("Ctrl+Alt+Space").unwrap(),
             },
             placement: IslandPlacement {
-                x_ratio: 0.25,
-                y_ratio: 0.75,
+                edge: DockEdge::Left,
+                along_ratio: 0.25,
                 ..Default::default()
             },
             update_check_enabled: false,
@@ -727,7 +736,6 @@ mod tests {
         let parsed = AppConfig::from_toml_str(&toml);
         assert_eq!(parsed.auto_start, cfg.auto_start);
         assert_eq!(parsed.edit_lock, cfg.edit_lock);
-        assert_eq!(parsed.split_bubble, cfg.split_bubble);
         assert_eq!(parsed.theme_mode, cfg.theme_mode);
         assert_eq!(parsed.theme_file, cfg.theme_file);
         assert_eq!(parsed.notes_dir, cfg.notes_dir);
@@ -736,7 +744,45 @@ mod tests {
         assert_eq!(parsed.last_update_check_unix, cfg.last_update_check_unix);
         assert_eq!(parsed.update_repo, cfg.update_repo);
         assert_eq!(parsed.mail_accounts, vec![acc]);
-        assert!((parsed.placement.x_ratio - 0.25).abs() < 0.001);
-        assert!((parsed.placement.y_ratio - 0.75).abs() < 0.001);
+        assert_eq!(parsed.placement.edge, DockEdge::Left);
+        assert!(!parsed.placement.edge.is_horizontal());
+        assert!((parsed.placement.along_ratio - 0.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn legacy_island_xy_config_is_loaded_for_edge_migration() {
+        let src = "[island]\nx_ratio = 0.5000\ny_ratio = 0.5000\n";
+        let parsed = AppConfig::from_toml_str(src);
+        assert_eq!(parsed.placement.legacy_free, Some((0.5, 0.5)));
+        assert_eq!(parsed.placement.edge, DockEdge::Top);
+    }
+
+    #[test]
+    fn legacy_split_bubble_setting_is_read_without_error_and_not_rewritten() {
+        let src = "[island]\nedge = \"left\"\nalong_ratio = 0.4\nedit_lock = false\nsplit_bubble = true\n";
+        let parsed = AppConfig::from_toml_str(src);
+        assert_eq!(parsed.placement.edge, DockEdge::Left);
+        assert!((parsed.placement.along_ratio - 0.4).abs() < 0.001);
+        assert!(!parsed.edit_lock);
+        assert!(!parsed.to_toml_string().contains("split_bubble"));
+    }
+
+    #[test]
+    fn dock_toml_round_trips_edge_and_along_ratio() {
+        let cfg = AppConfig {
+            placement: IslandPlacement {
+                edge: DockEdge::Right,
+                along_ratio: 0.8,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let toml = cfg.to_toml_string();
+        assert!(toml.contains("edge = \"right\""));
+        assert!(toml.contains("along_ratio = 0.8000"));
+        let parsed = AppConfig::from_toml_str(&toml);
+        assert_eq!(parsed.placement.edge, DockEdge::Right);
+        assert!((parsed.placement.along_ratio - 0.8).abs() < 0.001);
+        assert!(parsed.placement.legacy_free.is_none());
     }
 }

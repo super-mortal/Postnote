@@ -5,8 +5,9 @@ use windows::System::DispatcherQueueController;
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionColorBrush, CompositionGeometricClip, CompositionRoundedRectangleGeometry,
-    CompositionSpriteShape, Compositor, ContainerVisual, ShapeVisual, SpriteVisual,
+    CompositionColorBrush, CompositionGeometricClip, CompositionLineGeometry,
+    CompositionRoundedRectangleGeometry, CompositionSpriteShape, Compositor, ContainerVisual,
+    ShapeVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -14,7 +15,7 @@ use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
     RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize,
 };
-use windows_core::{Interface, h};
+use windows_core::{HSTRING, Interface, h};
 use windows_numerics::{Vector2, Vector3};
 
 use crate::d2d_surface::{D2dSurfaceLayer, D3dDriverKind};
@@ -61,8 +62,9 @@ pub struct SpringParams {
 impl Default for SpringParams {
     fn default() -> Self {
         Self {
-            damping_ratio: 0.74,
-            period_ms: 58,
+            // Mist Porcelain: critically damped feel, no visible overshoot.
+            damping_ratio: 0.90,
+            period_ms: 56,
         }
     }
 }
@@ -98,66 +100,51 @@ pub struct ShellAppearance {
     pub tint: Rgba8,
     pub border: Rgba8,
     pub idle_dot: Rgba8,
-    pub split_bubble_tint: Rgba8,
-    pub split_bubble_border: Rgba8,
-    pub split_bubble_accent: Rgba8,
 }
 
 impl Default for ShellAppearance {
     fn default() -> Self {
         Self {
-            tint: Rgba8::new(15, 16, 22, 208),
-            border: Rgba8::new(255, 255, 255, 48),
-            idle_dot: Rgba8::new(56, 189, 248, 220),
-            split_bubble_tint: Rgba8::new(15, 16, 22, 214),
-            split_bubble_border: Rgba8::new(255, 255, 255, 56),
-            split_bubble_accent: Rgba8::new(251, 146, 60, 240),
+            // Mist Porcelain dark defaults (theme.rs overrides these per active theme).
+            tint: Rgba8::new(30, 30, 35, 230),
+            border: Rgba8::new(255, 255, 255, 26),
+            idle_dot: Rgba8::new(76, 194, 255, 240),
         }
     }
 }
 
-/// Target geometry & visibility for the secondary multi-activity split bubble
-/// rendered alongside the collapsed idle pill.
-#[derive(Debug, Clone, Copy)]
-pub struct SplitBubbleTarget {
-    pub visible: bool,
-    pub offset_x: f32,
-    pub offset_y: f32,
-    pub width: f32,
-    pub height: f32,
-    pub corner_radius: f32,
-    pub animate: bool,
-}
-
-impl Default for SplitBubbleTarget {
-    fn default() -> Self {
-        Self {
-            visible: false,
-            offset_x: 0.0,
-            offset_y: 0.0,
-            width: 34.0,
-            height: 34.0,
-            corner_radius: 17.0,
-            animate: false,
-        }
-    }
+/// Screen edge a collapsed island shape is anchored to. The composition layer
+/// extends the rounded clip beyond the outer window edge by the corner radius
+/// and lets the HWND boundary clip it, producing a square outer edge with
+/// rounded inner corners while keeping spring-animated `CornerRadius`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockSide {
+    Top,
+    Bottom,
+    Left,
+    Right,
 }
 
 /// Target geometry & visual state for the island inside the HWND canvas.
 #[derive(Debug, Clone, Copy)]
 pub struct IslandMorphTarget {
-    /// Top-left offset of the pill/panel inside the HWND canvas (physical px).
+    /// Top-left offset of the visible pill/panel body inside the HWND canvas (physical px).
     pub offset_x: f32,
     pub offset_y: f32,
-    /// Width and height of the pill/panel (physical px).
+    /// Visible width and height of the body (physical px).
     pub width: f32,
     pub height: f32,
-    /// Dynamic corner radius (physical px). For pill state, `height / 2.0`.
+    /// Dynamic inner corner radius (physical px).
     pub corner_radius: f32,
+    /// `Some(edge)` for a docked collapsed shape (square outer edge / rounded
+    /// inner corners); `None` for the uniformly-rounded expanded panel.
+    pub dock_side: Option<DockSide>,
     /// Uniform hover scale applied around the pill center (1.0 normal, ~1.06 hover).
     pub hover_scale: f32,
     /// Expanded content opacity (0.0 when collapsed, 1.0 when expanded).
     pub content_opacity: f32,
+    /// Collapsed dock content (hover capsule / alert card) opacity.
+    pub dock_content_opacity: f32,
     /// Whether to animate with GPU springs or snap immediately.
     pub animate: bool,
 }
@@ -184,6 +171,26 @@ impl Drop for WinRtGuard {
 /// Manages the `Windows.UI.Composition` visual tree, `HostBackdropBrush`,
 /// dynamic `CompositionRoundedRectangleGeometry` clip, GPU spring animations,
 /// and optional D2D/DirectWrite drawing surface.
+/// Stop every subchannel animation that `start_vec2_spring` may have started on a
+/// rounded-rectangle geometry. Stopping only the composite property (e.g. "Offset")
+/// leaves "Offset.X"/"Offset.Y" subchannel springs alive, which then keep overriding
+/// a later instant `SetOffset` and can push the docked sliver outside its HWND.
+fn stop_geometry_animations(geometry: &CompositionRoundedRectangleGeometry) {
+    for prop in [
+        "Size",
+        "Size.X",
+        "Size.Y",
+        "CornerRadius",
+        "CornerRadius.X",
+        "CornerRadius.Y",
+        "Offset",
+        "Offset.X",
+        "Offset.Y",
+    ] {
+        let _ = geometry.StopAnimation(&HSTRING::from(prop));
+    }
+}
+
 pub struct CompositionIsland {
     _winrt: WinRtGuard,
     _dispatcher_controller: DispatcherQueueController,
@@ -199,27 +206,16 @@ pub struct CompositionIsland {
     tint_brush: CompositionColorBrush,
     border_visual: ShapeVisual,
     border_brush: CompositionColorBrush,
+    outer_line_visual: ShapeVisual,
+    outer_line_geometry: CompositionLineGeometry,
     idle_dot_visual: SpriteVisual,
     idle_dot_brush: CompositionColorBrush,
-    // Secondary multi-activity split bubble subtree
-    split_root: ContainerVisual,
-    split_clipped: ContainerVisual,
-    split_clip_geometry: CompositionRoundedRectangleGeometry,
-    split_border_geometry: CompositionRoundedRectangleGeometry,
-    split_backdrop: SpriteVisual,
-    split_tint_visual: SpriteVisual,
-    split_tint_brush: CompositionColorBrush,
-    split_border_visual: ShapeVisual,
-    split_border_brush: CompositionColorBrush,
-    split_badge_visual: SpriteVisual,
-    split_badge_brush: CompositionColorBrush,
     pure_expanded_layer: ContainerVisual,
     d2d_layer: Option<D2dSurfaceLayer>,
     backend: RenderBackend,
     canvas_size: (f32, f32),
     current_scale: f32,
     used_native_spring: bool,
-    pill_alert_active: bool,
     pill_visual_attached: bool,
 }
 
@@ -380,79 +376,23 @@ impl CompositionIsland {
         border_visual.Shapes()?.Append(&border_shape)?;
         island_root.Children()?.InsertAtTop(&border_visual)?;
 
-        // Secondary multi-activity split bubble subtree (hidden by default).
-        let split_root = compositor.CreateContainerVisual()?;
-        split_root.SetSize(Vector2 {
+        // Layer 5b: Straight luminous stroke along the docked outer edge (the
+        // extended rounded clip keeps the rest of the outline on the inner sides).
+        let outer_line_geometry = compositor.CreateLineGeometry()?;
+        outer_line_geometry.SetStart(Vector2 { X: -10.0, Y: -10.0 })?;
+        outer_line_geometry.SetEnd(Vector2 { X: -10.0, Y: -10.0 })?;
+        let outer_line_shape: CompositionSpriteShape =
+            compositor.CreateSpriteShapeWithGeometry(&outer_line_geometry)?;
+        outer_line_shape.SetStrokeBrush(&border_brush)?;
+        outer_line_shape.SetStrokeThickness((1.0 * dpi_scale).max(1.0))?;
+        let outer_line_visual = compositor.CreateShapeVisual()?;
+        outer_line_visual.SetSize(Vector2 {
             X: canvas_width,
             Y: canvas_height,
         })?;
-        split_root.SetOpacity(0.0)?;
-        root_container.Children()?.InsertAtTop(&split_root)?;
-
-        let split_clip_geometry = compositor.CreateRoundedRectangleGeometry()?;
-        let split_clip = compositor.CreateGeometricClipWithGeometry(&split_clip_geometry)?;
-        let split_clipped = compositor.CreateContainerVisual()?;
-        split_clipped.SetSize(Vector2 {
-            X: canvas_width,
-            Y: canvas_height,
-        })?;
-        split_clipped.SetClip(&split_clip)?;
-        split_root.Children()?.InsertAtTop(&split_clipped)?;
-
-        let split_backdrop = compositor.CreateSpriteVisual()?;
-        split_backdrop.SetSize(Vector2 {
-            X: canvas_width,
-            Y: canvas_height,
-        })?;
-        split_backdrop.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
-        split_clipped.Children()?.InsertAtTop(&split_backdrop)?;
-
-        let split_tint_brush = compositor
-            .CreateColorBrushWithColor(default_appearance.split_bubble_tint.to_winrt())?;
-        let split_tint_visual = compositor.CreateSpriteVisual()?;
-        split_tint_visual.SetSize(Vector2 {
-            X: canvas_width,
-            Y: canvas_height,
-        })?;
-        split_tint_visual.SetBrush(&split_tint_brush)?;
-        split_clipped.Children()?.InsertAtTop(&split_tint_visual)?;
-
-        let badge_sz = (10.0 * dpi_scale).round();
-        let badge_geo = compositor.CreateRoundedRectangleGeometry()?;
-        badge_geo.SetSize(Vector2 {
-            X: badge_sz,
-            Y: badge_sz,
-        })?;
-        badge_geo.SetCornerRadius(Vector2 {
-            X: badge_sz * 0.5,
-            Y: badge_sz * 0.5,
-        })?;
-        let badge_clip = compositor.CreateGeometricClipWithGeometry(&badge_geo)?;
-        let split_badge_brush = compositor
-            .CreateColorBrushWithColor(default_appearance.split_bubble_accent.to_winrt())?;
-        let split_badge_visual = compositor.CreateSpriteVisual()?;
-        split_badge_visual.SetSize(Vector2 {
-            X: badge_sz,
-            Y: badge_sz,
-        })?;
-        split_badge_visual.SetClip(&badge_clip)?;
-        split_badge_visual.SetBrush(&split_badge_brush)?;
-        split_clipped.Children()?.InsertAtTop(&split_badge_visual)?;
-
-        let split_border_geometry = compositor.CreateRoundedRectangleGeometry()?;
-        let split_border_brush = compositor
-            .CreateColorBrushWithColor(default_appearance.split_bubble_border.to_winrt())?;
-        let split_border_shape =
-            compositor.CreateSpriteShapeWithGeometry(&split_border_geometry)?;
-        split_border_shape.SetStrokeBrush(&split_border_brush)?;
-        split_border_shape.SetStrokeThickness((1.0 * dpi_scale).max(1.0))?;
-        let split_border_visual = compositor.CreateShapeVisual()?;
-        split_border_visual.SetSize(Vector2 {
-            X: canvas_width,
-            Y: canvas_height,
-        })?;
-        split_border_visual.Shapes()?.Append(&split_border_shape)?;
-        split_root.Children()?.InsertAtTop(&split_border_visual)?;
+        outer_line_visual.Shapes()?.Append(&outer_line_shape)?;
+        outer_line_visual.SetOpacity(0.0)?;
+        island_root.Children()?.InsertAtTop(&outer_line_visual)?;
 
         Ok(Self {
             _winrt: winrt,
@@ -469,26 +409,16 @@ impl CompositionIsland {
             tint_brush,
             border_visual,
             border_brush,
+            outer_line_visual,
+            outer_line_geometry,
             idle_dot_visual,
             idle_dot_brush,
-            split_root,
-            split_clipped,
-            split_clip_geometry,
-            split_border_geometry,
-            split_backdrop,
-            split_tint_visual,
-            split_tint_brush,
-            split_border_visual,
-            split_border_brush,
-            split_badge_visual,
-            split_badge_brush,
             pure_expanded_layer,
             d2d_layer,
             backend,
             canvas_size: (canvas_width, canvas_height),
             current_scale: 1.0,
             used_native_spring: false,
-            pill_alert_active: false,
             pill_visual_attached: false,
         })
     }
@@ -517,15 +447,11 @@ impl CompositionIsland {
         self.backdrop_visual.SetSize(sz)?;
         self.tint_visual.SetSize(sz)?;
         self.border_visual.SetSize(sz)?;
-        self.split_root.SetSize(sz)?;
-        self.split_clipped.SetSize(sz)?;
-        self.split_backdrop.SetSize(sz)?;
-        self.split_tint_visual.SetSize(sz)?;
-        self.split_border_visual.SetSize(sz)?;
+        self.outer_line_visual.SetSize(sz)?;
         Ok(())
     }
 
-    /// Update Composition shell colors (acrylic tint, border, idle dot, split bubble)
+    /// Update Composition shell colors (acrylic tint, border, idle dot)
     /// when switching between Dark, Light, or custom `theme.toml` themes.
     pub fn apply_shell_appearance(
         &mut self,
@@ -535,111 +461,6 @@ impl CompositionIsland {
         self.border_brush.SetColor(appearance.border.to_winrt())?;
         self.idle_dot_brush
             .SetColor(appearance.idle_dot.to_winrt())?;
-        self.split_tint_brush
-            .SetColor(appearance.split_bubble_tint.to_winrt())?;
-        self.split_border_brush
-            .SetColor(appearance.split_bubble_border.to_winrt())?;
-        self.split_badge_brush
-            .SetColor(appearance.split_bubble_accent.to_winrt())?;
-        Ok(())
-    }
-
-    /// Position and animate the secondary multi-activity split bubble alongside the pill.
-    pub fn apply_split_bubble(
-        &mut self,
-        target: SplitBubbleTarget,
-        spring: SpringParams,
-    ) -> windows_core::Result<()> {
-        let size = Vector2 {
-            X: target.width.max(1.0),
-            Y: target.height.max(1.0),
-        };
-        let radius = Vector2 {
-            X: target.corner_radius,
-            Y: target.corner_radius,
-        };
-        let offset = Vector2 {
-            X: target.offset_x,
-            Y: target.offset_y,
-        };
-        let border_inset = 0.5_f32;
-        let border_size = Vector2 {
-            X: (size.X - border_inset * 2.0).max(1.0),
-            Y: (size.Y - border_inset * 2.0).max(1.0),
-        };
-        let border_radius = Vector2 {
-            X: (target.corner_radius - border_inset).max(0.0),
-            Y: (target.corner_radius - border_inset).max(0.0),
-        };
-        let border_offset = Vector2 {
-            X: target.offset_x + border_inset,
-            Y: target.offset_y + border_inset,
-        };
-
-        let badge_sz = self.split_badge_visual.Size()?;
-        self.split_badge_visual.SetOffset(Vector3 {
-            X: target.offset_x + (size.X - badge_sz.X) * 0.5,
-            Y: target.offset_y + (size.Y - badge_sz.Y) * 0.5,
-            Z: 0.0,
-        })?;
-
-        let target_opacity = if target.visible { 1.0 } else { 0.0 };
-
-        if target.animate {
-            let _ = self.start_vec2_spring(&self.split_clip_geometry, h!("Size"), size, spring);
-            let _ = self.start_vec2_spring(
-                &self.split_clip_geometry,
-                h!("CornerRadius"),
-                radius,
-                spring,
-            );
-            let _ = self.start_vec2_spring(&self.split_clip_geometry, h!("Offset"), offset, spring);
-
-            let _ = self.start_vec2_spring(
-                &self.split_border_geometry,
-                h!("Size"),
-                border_size,
-                spring,
-            );
-            let _ = self.start_vec2_spring(
-                &self.split_border_geometry,
-                h!("CornerRadius"),
-                border_radius,
-                spring,
-            );
-            let _ = self.start_vec2_spring(
-                &self.split_border_geometry,
-                h!("Offset"),
-                border_offset,
-                spring,
-            );
-
-            let op_anim = self.compositor.CreateScalarKeyFrameAnimation()?;
-            op_anim.InsertKeyFrame(1.0, target_opacity)?;
-            op_anim.SetDuration(TimeSpan {
-                Duration: 180 * 10_000,
-            })?;
-            self.split_root.StartAnimation(h!("Opacity"), &op_anim)?;
-        } else {
-            self.split_clip_geometry.StopAnimation(h!("Size"))?;
-            self.split_clip_geometry.StopAnimation(h!("CornerRadius"))?;
-            self.split_clip_geometry.StopAnimation(h!("Offset"))?;
-            self.split_clip_geometry.SetSize(size)?;
-            self.split_clip_geometry.SetCornerRadius(radius)?;
-            self.split_clip_geometry.SetOffset(offset)?;
-
-            self.split_border_geometry.StopAnimation(h!("Size"))?;
-            self.split_border_geometry
-                .StopAnimation(h!("CornerRadius"))?;
-            self.split_border_geometry.StopAnimation(h!("Offset"))?;
-            self.split_border_geometry.SetSize(border_size)?;
-            self.split_border_geometry.SetCornerRadius(border_radius)?;
-            self.split_border_geometry.SetOffset(border_offset)?;
-
-            self.split_root.StopAnimation(h!("Opacity"))?;
-            self.split_root.SetOpacity(target_opacity)?;
-        }
-
         Ok(())
     }
 
@@ -650,31 +471,133 @@ impl CompositionIsland {
         target: IslandMorphTarget,
         spring: SpringParams,
     ) -> windows_core::Result<()> {
+        let dock_side = target.dock_side;
+        let r = if dock_side.is_some() {
+            target
+                .corner_radius
+                .max(0.0)
+                .min(target.width * 0.5)
+                .min(target.height * 0.5)
+        } else {
+            target.corner_radius.max(0.0)
+        };
+        // Docked shapes extend the rounded geometry past the outer window edge
+        // by the corner radius; the HWND clips that strip, leaving square outer
+        // corners and rounded inner corners while staying spring-animatable.
+        let (geom_x, geom_y, geom_w, geom_h) = match dock_side {
+            Some(DockSide::Top) => (
+                target.offset_x,
+                target.offset_y - r,
+                target.width,
+                target.height + r,
+            ),
+            Some(DockSide::Bottom) => (
+                target.offset_x,
+                target.offset_y,
+                target.width,
+                target.height + r,
+            ),
+            Some(DockSide::Left) => (
+                target.offset_x - r,
+                target.offset_y,
+                target.width + r,
+                target.height,
+            ),
+            Some(DockSide::Right) => (
+                target.offset_x,
+                target.offset_y,
+                target.width + r,
+                target.height,
+            ),
+            None => (
+                target.offset_x,
+                target.offset_y,
+                target.width,
+                target.height,
+            ),
+        };
+
         let size = Vector2 {
-            X: target.width,
-            Y: target.height,
+            X: geom_w.max(1.0),
+            Y: geom_h.max(1.0),
         };
-        let radius = Vector2 {
-            X: target.corner_radius,
-            Y: target.corner_radius,
-        };
+        let radius = Vector2 { X: r, Y: r };
         let offset = Vector2 {
-            X: target.offset_x,
-            Y: target.offset_y,
+            X: geom_x,
+            Y: geom_y,
         };
 
         let border_inset = 0.5_f32;
         let border_size = Vector2 {
-            X: (target.width - border_inset * 2.0).max(1.0),
-            Y: (target.height - border_inset * 2.0).max(1.0),
+            X: (size.X - border_inset * 2.0).max(1.0),
+            Y: (size.Y - border_inset * 2.0).max(1.0),
         };
         let border_radius = Vector2 {
-            X: (target.corner_radius - border_inset).max(0.0),
-            Y: (target.corner_radius - border_inset).max(0.0),
+            X: (r - border_inset).max(0.0),
+            Y: (r - border_inset).max(0.0),
         };
         let border_offset = Vector2 {
-            X: target.offset_x + border_inset,
-            Y: target.offset_y + border_inset,
+            X: geom_x + border_inset,
+            Y: geom_y + border_inset,
+        };
+
+        let (line_start, line_end) = match dock_side {
+            Some(DockSide::Top) => {
+                let y = target.offset_y + border_inset;
+                (
+                    Vector2 {
+                        X: target.offset_x + border_inset,
+                        Y: y,
+                    },
+                    Vector2 {
+                        X: target.offset_x + target.width - border_inset,
+                        Y: y,
+                    },
+                )
+            }
+            Some(DockSide::Bottom) => {
+                let y = target.offset_y + target.height - border_inset;
+                (
+                    Vector2 {
+                        X: target.offset_x + border_inset,
+                        Y: y,
+                    },
+                    Vector2 {
+                        X: target.offset_x + target.width - border_inset,
+                        Y: y,
+                    },
+                )
+            }
+            Some(DockSide::Left) => {
+                let x = target.offset_x + border_inset;
+                (
+                    Vector2 {
+                        X: x,
+                        Y: target.offset_y + border_inset,
+                    },
+                    Vector2 {
+                        X: x,
+                        Y: target.offset_y + target.height - border_inset,
+                    },
+                )
+            }
+            Some(DockSide::Right) => {
+                let x = target.offset_x + target.width - border_inset;
+                (
+                    Vector2 {
+                        X: x,
+                        Y: target.offset_y + border_inset,
+                    },
+                    Vector2 {
+                        X: x,
+                        Y: target.offset_y + target.height - border_inset,
+                    },
+                )
+            }
+            None => (
+                Vector2 { X: -10.0, Y: -10.0 },
+                Vector2 { X: -10.0, Y: -10.0 },
+            ),
         };
 
         // Keep scale anchored at the current island visual center.
@@ -684,7 +607,8 @@ impl CompositionIsland {
             Z: 0.0,
         })?;
 
-        // Position the expanded content layer at the target top-left.
+        // Position the expanded content layer and collapsed dock content at the
+        // visible body top-left.
         let content_offset = Vector3 {
             X: target.offset_x,
             Y: target.offset_y,
@@ -697,14 +621,6 @@ impl CompositionIsland {
                 pv.SetOffset(content_offset)?;
             }
         }
-
-        // Position idle indicator dot neatly inside the right side of the pill.
-        let dot_sz = self.idle_dot_visual.Size()?;
-        self.idle_dot_visual.SetOffset(Vector3 {
-            X: target.offset_x + target.width - dot_sz.X * 3.0,
-            Y: target.offset_y + (target.height - dot_sz.Y) * 0.5,
-            Z: 0.0,
-        })?;
 
         if target.animate {
             let s1 = self.start_vec2_spring(&self.clip_geometry, h!("Size"), size, spring)?;
@@ -722,6 +638,9 @@ impl CompositionIsland {
             )?;
             self.start_vec2_spring(&self.border_geometry, h!("Offset"), border_offset, spring)?;
 
+            self.start_line_endpoint_spring(&self.outer_line_geometry, "Start", line_start, spring);
+            self.start_line_endpoint_spring(&self.outer_line_geometry, "End", line_end, spring);
+
             if (self.current_scale - target.hover_scale).abs() > 0.001 {
                 let hover_spring = SpringParams {
                     damping_ratio: 0.68,
@@ -731,23 +650,36 @@ impl CompositionIsland {
                 self.current_scale = target.hover_scale;
             }
 
-            self.animate_opacity(target.content_opacity)?;
+            self.animate_opacity(target.content_opacity, target.dock_content_opacity)?;
+            let line_op = self.compositor.CreateScalarKeyFrameAnimation()?;
+            line_op.InsertKeyFrame(1.0, if dock_side.is_some() { 1.0 } else { 0.0 })?;
+            line_op.SetDuration(TimeSpan {
+                Duration: 120 * 10_000,
+            })?;
+            self.outer_line_visual
+                .StartAnimation(h!("Opacity"), &line_op)?;
         } else {
-            self.clip_geometry.StopAnimation(h!("Size"))?;
-            self.clip_geometry.StopAnimation(h!("CornerRadius"))?;
-            self.clip_geometry.StopAnimation(h!("Offset"))?;
-            self.clip_geometry.SetSize(size)?;
-            self.clip_geometry.SetCornerRadius(radius)?;
-            self.clip_geometry.SetOffset(offset)?;
+            self.commit_geometry_instant(&self.clip_geometry, size, radius, offset)?;
+            self.commit_geometry_instant(
+                &self.border_geometry,
+                border_size,
+                border_radius,
+                border_offset,
+            )?;
 
-            self.border_geometry.StopAnimation(h!("Size"))?;
-            self.border_geometry.StopAnimation(h!("CornerRadius"))?;
-            self.border_geometry.StopAnimation(h!("Offset"))?;
-            self.border_geometry.SetSize(border_size)?;
-            self.border_geometry.SetCornerRadius(border_radius)?;
-            self.border_geometry.SetOffset(border_offset)?;
+            let _ = self.outer_line_geometry.StopAnimation(h!("Start.X"));
+            let _ = self.outer_line_geometry.StopAnimation(h!("Start.Y"));
+            let _ = self.outer_line_geometry.StopAnimation(h!("End.X"));
+            let _ = self.outer_line_geometry.StopAnimation(h!("End.Y"));
+            self.outer_line_geometry.SetStart(line_start)?;
+            self.outer_line_geometry.SetEnd(line_end)?;
+            self.outer_line_visual.StopAnimation(h!("Opacity"))?;
+            self.outer_line_visual
+                .SetOpacity(if dock_side.is_some() { 1.0 } else { 0.0 })?;
 
-            self.island_root.StopAnimation(h!("Scale"))?;
+            let _ = self.island_root.StopAnimation(h!("Scale"));
+            let _ = self.island_root.StopAnimation(h!("Scale.X"));
+            let _ = self.island_root.StopAnimation(h!("Scale.Y"));
             self.island_root.SetScale(Vector3 {
                 X: target.hover_scale,
                 Y: target.hover_scale,
@@ -755,24 +687,17 @@ impl CompositionIsland {
             })?;
             self.current_scale = target.hover_scale;
 
-            let collapsed_vis = 1.0 - target.content_opacity;
-            let dot_opacity = if self.pill_alert_active {
-                0.0
-            } else {
-                collapsed_vis
-            };
-            let pill_opacity = if self.pill_alert_active {
-                collapsed_vis
-            } else {
-                0.0
-            };
-            self.idle_dot_visual.SetOpacity(dot_opacity)?;
+            self.idle_dot_visual.StopAnimation(h!("Opacity"))?;
+            self.idle_dot_visual.SetOpacity(0.0)?;
             if let Some(d2d) = &self.d2d_layer {
+                d2d.visual().StopAnimation(h!("Opacity"))?;
                 d2d.visual().SetOpacity(target.content_opacity)?;
                 if let Some(pv) = d2d.pill_visual() {
-                    pv.SetOpacity(pill_opacity)?;
+                    pv.StopAnimation(h!("Opacity"))?;
+                    pv.SetOpacity(target.dock_content_opacity)?;
                 }
             } else {
+                self.pure_expanded_layer.StopAnimation(h!("Opacity"))?;
                 self.pure_expanded_layer
                     .SetOpacity(target.content_opacity)?;
             }
@@ -781,9 +706,9 @@ impl CompositionIsland {
         Ok(())
     }
 
-    /// Configure and redraw the collapsed-pill live alert surface (e.g. OTP badge),
-    /// or deactivate it to return to the minimal idle pill dot.
-    pub fn set_pill_alert<F>(
+    /// Configure and redraw the collapsed dock content surface (hover capsule
+    /// hint or verification card), or hide it when `active == false`.
+    pub fn set_collapsed_content<F>(
         &mut self,
         active: bool,
         width_px: f32,
@@ -799,7 +724,6 @@ impl CompositionIsland {
             f32,
         ) -> windows_core::Result<()>,
     {
-        self.pill_alert_active = active;
         if active {
             if let Some(d2d) = self.d2d_layer.as_mut() {
                 let newly_created = d2d.pill_visual().is_none();
@@ -820,7 +744,6 @@ impl CompositionIsland {
         }
         Ok(())
     }
-
     /// Ask DXGI (if initialized) to trim idle working set buffers.
     pub fn trim_graphics_memory(&self) {
         if let Some(d2d) = &self.d2d_layer {
@@ -857,6 +780,39 @@ impl CompositionIsland {
     {
         if let Some(d2d) = self.d2d_layer.as_mut() {
             d2d.redraw(dpi_scale, draw_fn)?;
+        }
+        Ok(())
+    }
+
+    /// Force a rounded-rectangle geometry to an exact instant value, replacing any
+    /// in-flight subchannel springs (StopAnimation alone can leave a Composition
+    /// spring visually driving the geometry even though the base getter updates).
+    fn commit_geometry_instant(
+        &self,
+        geometry: &CompositionRoundedRectangleGeometry,
+        size: Vector2,
+        radius: Vector2,
+        offset: Vector2,
+    ) -> windows_core::Result<()> {
+        stop_geometry_animations(geometry);
+        geometry.SetSize(size)?;
+        geometry.SetCornerRadius(radius)?;
+        geometry.SetOffset(offset)?;
+        for (property, value) in [
+            (h!("Size"), size),
+            (h!("CornerRadius"), radius),
+            (h!("Offset"), offset),
+        ] {
+            let anim_x = self.compositor.CreateScalarKeyFrameAnimation()?;
+            anim_x.InsertKeyFrame(1.0, value.X)?;
+            let _ = anim_x.SetDuration(TimeSpan { Duration: 1 });
+            let prop_x = HSTRING::from(format!("{property}.X"));
+            let _ = geometry.StartAnimation(&prop_x, &anim_x);
+            let anim_y = self.compositor.CreateScalarKeyFrameAnimation()?;
+            anim_y.InsertKeyFrame(1.0, value.Y)?;
+            let _ = anim_y.SetDuration(TimeSpan { Duration: 1 });
+            let prop_y = HSTRING::from(format!("{property}.Y"));
+            let _ = geometry.StartAnimation(&prop_y, &anim_y);
         }
         Ok(())
     }
@@ -921,29 +877,47 @@ impl CompositionIsland {
         Ok(false)
     }
 
-    fn animate_opacity(&self, target_content_opacity: f32) -> windows_core::Result<()> {
+    fn start_line_endpoint_spring(
+        &self,
+        geometry: &CompositionLineGeometry,
+        endpoint: &str,
+        final_value: Vector2,
+        spring: SpringParams,
+    ) {
+        let prop_x = windows_core::HSTRING::from(format!("{endpoint}.X"));
+        let prop_y = windows_core::HSTRING::from(format!("{endpoint}.Y"));
+        let start_ok = self
+            .make_scalar_spring(final_value.X, spring)
+            .and_then(|anim| geometry.StartAnimation(&prop_x, &anim));
+        let end_ok = self
+            .make_scalar_spring(final_value.Y, spring)
+            .and_then(|anim| geometry.StartAnimation(&prop_y, &anim));
+        if start_ok.is_err() || end_ok.is_err() {
+            let _ = geometry.StopAnimation(&prop_x);
+            let _ = geometry.StopAnimation(&prop_y);
+            if endpoint == "Start" {
+                let _ = geometry.SetStart(final_value);
+            } else {
+                let _ = geometry.SetEnd(final_value);
+            }
+        }
+    }
+
+    fn animate_opacity(
+        &self,
+        target_content_opacity: f32,
+        dock_content_opacity: f32,
+    ) -> windows_core::Result<()> {
         let content_anim = self.compositor.CreateScalarKeyFrameAnimation()?;
         content_anim.InsertKeyFrame(1.0, target_content_opacity)?;
         content_anim.SetDuration(TimeSpan {
             Duration: 180 * 10_000,
         })?;
 
-        let collapsed_vis = 1.0 - target_content_opacity;
-        let dot_target = if self.pill_alert_active {
-            0.0
-        } else {
-            collapsed_vis
-        };
-        let pill_target = if self.pill_alert_active {
-            collapsed_vis
-        } else {
-            0.0
-        };
-
         let dot_anim = self.compositor.CreateScalarKeyFrameAnimation()?;
-        dot_anim.InsertKeyFrame(1.0, dot_target)?;
+        dot_anim.InsertKeyFrame(1.0, 0.0)?;
         dot_anim.SetDuration(TimeSpan {
-            Duration: 150 * 10_000,
+            Duration: 120 * 10_000,
         })?;
 
         self.idle_dot_visual
@@ -952,7 +926,7 @@ impl CompositionIsland {
             d2d.visual().StartAnimation(h!("Opacity"), &content_anim)?;
             if let Some(pv) = d2d.pill_visual() {
                 let pill_anim = self.compositor.CreateScalarKeyFrameAnimation()?;
-                pill_anim.InsertKeyFrame(1.0, pill_target)?;
+                pill_anim.InsertKeyFrame(1.0, dock_content_opacity)?;
                 pill_anim.SetDuration(TimeSpan {
                     Duration: 150 * 10_000,
                 })?;

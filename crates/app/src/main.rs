@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Postnote v1 — M5 Full Settings, Daily WinHTTP Update Check, Safe Out-of-Process
 //! Crash Dump & Release Entrypoint.
 //!
@@ -16,8 +18,8 @@ use std::time::Duration;
 
 use notes_worker::{IoCommand, IoEvent, NotesWorker, WorkerStartupOverrides};
 use postnote_core::{
-    ActivitySummary, AppConfig, HotkeyBinding, HotkeySettings, IslandPlacement, MailAccountConfig,
-    MailOpenPreference, ScreenRect, ThemePreference, github_latest_release_url,
+    ActivitySummary, AppConfig, DockEdge, HotkeyBinding, HotkeySettings, IslandPlacement,
+    MailAccountConfig, MailOpenPreference, ScreenRect, ThemePreference, github_latest_release_url,
     should_run_daily_check, unix_now,
 };
 use postnote_editor::{KeyModifiers, SelfDrawnEditor};
@@ -27,20 +29,21 @@ use postnote_platform::window::{
 use postnote_platform::{
     CursorKind, GlobalHotkeyManager, HOTKEY_QUICK_NEW_NOTE, HOTKEY_TOGGLE_ISLAND, HWND, HotkeySpec,
     IslandWindow, MonitorGeometry, PlatformResult, TrayCommand, WindowEventHandler,
-    default_config_dir, default_notes_dir, enable_per_monitor_dpi_v2, install_crash_handler,
-    is_autostart_enabled, kill_timer, loaded_graphics_modules, maybe_run_crash_dump_helper,
-    open_external_url, pick_folder, pick_toml_file, post_app_event, post_quit,
-    primary_monitor_geometry, query_process_memory, run_message_loop, set_autostart_enabled,
-    set_timer, trigger_controlled_test_crash,
+    attach_parent_console, default_config_dir, default_notes_dir, enable_per_monitor_dpi_v2,
+    install_crash_handler, is_autostart_enabled, kill_timer, loaded_graphics_modules,
+    maybe_run_crash_dump_helper, open_external_url, pick_folder, pick_toml_file, post_app_event,
+    post_quit, primary_monitor_geometry, query_process_memory, run_message_loop,
+    set_autostart_enabled, set_timer, trigger_controlled_test_crash,
 };
-use postnote_render::{CompositionIsland, IslandMorphTarget, RenderBackend, SplitBubbleTarget};
+use postnote_render::{CompositionIsland, DockSide, IslandMorphTarget, RenderBackend};
 use postnote_sources::{
     ActivitySource, IdleSource, ImapTimingConfig, MailAccountSpec, MailEvent, MailManager,
     MockImapServer, MockMail, UpdateCheckOutcome, UpdateChecker,
 };
 use postnote_ui::{
     IslandMetrics, IslandPanel, IslandState, MailSubView, NotesSubView, PanelCommand, PanelTab,
-    PanelUpdate, Theme, ThemeMode, draw_collapsed_pill_alert,
+    PanelUpdate, PointDip, Theme, ThemeMode, alert_card_button_rects, draw_dock_alert_card,
+    draw_dock_hover_capsule, draw_sliver_eyes,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -53,13 +56,19 @@ const TIMER_IDLE_TRIM: usize = 5;
 const TIMER_UI_ANIM: usize = 6;
 const TIMER_MOCK_IMAP_PUSH: usize = 7;
 const TIMER_DAILY_UPDATE_POLL: usize = 8;
+const TIMER_ALERT_AUTO_HIDE: usize = 9;
+const TIMER_SLIVER_BLINK: usize = 10;
+const TIMER_SLIVER_BLINK_END: usize = 11;
 
 /// Poll every 6 hours so long-running sessions automatically run the daily update check.
 const DAILY_UPDATE_POLL_MS: u32 = 6 * 60 * 60 * 1000;
 
-const ALERT_PILL_WIDTH_DIP: f32 = 224.0;
+const COLLAPSE_ANIM_SETTLE_MS: u32 = 420;
+const DOCK_SHRINK_SETTLE_MS: u32 = 380;
 
 const DRAG_THRESHOLD_PX: i32 = 5;
+const SLIVER_BLINK_INTERVAL_MS: u32 = 7_000;
+const SLIVER_BLINK_DURATION_MS: u32 = 120;
 const VK_ESCAPE_U16: u16 = 0x1B;
 const IMN_CHANGECANDIDATE: u32 = 0x0003;
 const IMN_OPENCANDIDATE: u32 = 0x0005;
@@ -85,7 +94,6 @@ struct CliOptions {
     initial_ratio: Option<(f32, f32)>,
     initial_tab: InitialTab,
     initial_notes_view: Option<NotesSubView>,
-    split_bubble: bool,
     notes_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
     hotkey_new: Option<HotkeyBinding>,
@@ -111,7 +119,6 @@ impl CliOptions {
         let mut initial_ratio = None;
         let mut initial_tab = InitialTab::Notes;
         let mut initial_notes_view = None;
-        let mut split_bubble = false;
         let mut notes_dir = None;
         let mut config_path = None;
         let mut hotkey_new = None;
@@ -220,10 +227,6 @@ impl CliOptions {
                     hotkey_toggle = HotkeyBinding::parse(&args[i + 1]);
                     i += 2;
                 }
-                "--split-bubble" => {
-                    split_bubble = true;
-                    i += 1;
-                }
                 "--mock-imap" => {
                     mock_imap = true;
                     i += 1;
@@ -268,7 +271,6 @@ impl CliOptions {
             initial_ratio,
             initial_tab,
             initial_notes_view,
-            split_bubble,
             notes_dir,
             config_path,
             hotkey_new,
@@ -283,12 +285,37 @@ impl CliOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollapsedVisualKind {
+    Sliver,
+    Hover,
+    Alert,
+    Drag,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CollapsedVisual {
+    kind: CollapsedVisualKind,
+    body: ScreenRect,
+    radius_px: f32,
+    dock_side: DockSide,
+    vertical: bool,
+    free_floating: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertCardAction {
+    Copy,
+    Ignore,
+}
+
 #[derive(Default)]
 struct DragContext {
     pointer_down: bool,
     dragging: bool,
     start_screen: (i32, i32),
-    start_pill_origin: (i32, i32),
+    start_body_center: (i32, i32),
+    free_center: Option<(i32, i32)>,
 }
 
 struct BenchPlan {
@@ -302,7 +329,6 @@ struct ShellController {
     skip_config_persist: bool,
     has_cli_pos_override: bool,
     has_cli_theme_override: bool,
-    has_cli_split_override: bool,
     update_url_override: Option<String>,
     force_update_check_on_start: bool,
     modal_dialog_open: bool,
@@ -312,12 +338,12 @@ struct ShellController {
     metrics: IslandMetrics,
     state: IslandState,
     visible: bool,
-    split_bubble_enabled: bool,
-    pill_origin: (i32, i32),
     hwnd_origin: (i32, i32),
     hwnd_size: (i32, i32),
     expanded_panel_offset_px: (f32, f32),
     drag: DragContext,
+    alert_card_hovered: bool,
+    sliver_blink: bool,
     renderer: Option<CompositionIsland>,
     hotkeys: Option<GlobalHotkeyManager>,
     worker: Option<NotesWorker>,
@@ -331,6 +357,91 @@ struct ShellController {
     bench: Option<BenchPlan>,
 }
 
+fn dock_side_from_edge(edge: DockEdge) -> DockSide {
+    match edge {
+        DockEdge::Top => DockSide::Top,
+        DockEdge::Bottom => DockSide::Bottom,
+        DockEdge::Left => DockSide::Left,
+        DockEdge::Right => DockSide::Right,
+    }
+}
+
+fn cli_pos_to_dock(x_ratio: f32, y_ratio: f32) -> (DockEdge, f32) {
+    let x = x_ratio.clamp(0.0, 1.0);
+    let y = y_ratio.clamp(0.0, 1.0);
+    if y <= 0.0 {
+        (DockEdge::Top, x)
+    } else if y >= 1.0 {
+        (DockEdge::Bottom, x)
+    } else if x <= 0.0 {
+        (DockEdge::Left, y)
+    } else if x >= 1.0 {
+        (DockEdge::Right, y)
+    } else {
+        (DockEdge::Top, x)
+    }
+}
+
+fn collapsed_visual_for(
+    placement: &IslandPlacement,
+    work: ScreenRect,
+    metrics: &IslandMetrics,
+    kind: CollapsedVisualKind,
+) -> CollapsedVisual {
+    let horizontal = placement.edge.is_horizontal();
+    let (thickness, length, radius_px) = match kind {
+        CollapsedVisualKind::Sliver => (
+            metrics.sliver_thickness,
+            metrics.sliver_length,
+            metrics.sliver_radius(),
+        ),
+        CollapsedVisualKind::Hover | CollapsedVisualKind::Drag => (
+            metrics.hover_thickness,
+            metrics.hover_length,
+            metrics.hover_radius(),
+        ),
+        CollapsedVisualKind::Alert => {
+            if horizontal {
+                (
+                    metrics.alert_thickness,
+                    metrics.alert_length,
+                    metrics.alert_radius,
+                )
+            } else {
+                // Side-docked alert card opens horizontally inward from the edge.
+                (
+                    metrics.alert_length,
+                    metrics.alert_thickness,
+                    metrics.alert_radius,
+                )
+            }
+        }
+    };
+    let body = placement.resolve_dock_rect(work, thickness, length);
+    let max_radius = body.width().min(body.height()) as f32 * 0.5;
+    CollapsedVisual {
+        kind,
+        body,
+        radius_px: radius_px.clamp(0.0, max_radius.max(0.0)),
+        dock_side: dock_side_from_edge(placement.edge),
+        vertical: !horizontal,
+        free_floating: false,
+    }
+}
+
+fn collapsed_window_rect_for(
+    placement: &IslandPlacement,
+    work: ScreenRect,
+    metrics: &IslandMetrics,
+    kind: CollapsedVisualKind,
+) -> ScreenRect {
+    let visual = collapsed_visual_for(placement, work, metrics, kind);
+    let visual_hit = placement.resolve_hit_rect(work, visual.body, metrics.hit_thickness);
+    let sliver = collapsed_visual_for(placement, work, metrics, CollapsedVisualKind::Sliver);
+    let sliver_hit = placement.resolve_hit_rect(work, sliver.body, metrics.hit_thickness);
+    sliver_hit.union(visual_hit)
+}
+
 impl ShellController {
     fn new(
         mut config: AppConfig,
@@ -341,10 +452,16 @@ impl ShellController {
         opts: &CliOptions,
     ) -> Self {
         let metrics = IslandMetrics::from_monitor(&theme.metrics, monitor);
+        let work_rect = monitor_work_rect(monitor);
         config.placement.edge_margin = metrics.edge_margin_px;
+        config
+            .placement
+            .migrate_legacy(work_rect, metrics.pill_w, metrics.pill_h);
         if let Some((xr, yr)) = opts.initial_ratio {
-            config.placement.x_ratio = xr;
-            config.placement.y_ratio = yr;
+            let (edge, along) = cli_pos_to_dock(xr, yr);
+            config.placement.edge = edge;
+            config.placement.along_ratio = along;
+            config.placement.legacy_free = None;
         }
         if let Some(hk) = &opts.hotkey_new {
             config.hotkeys.quick_new_note = hk.clone();
@@ -356,20 +473,16 @@ impl ShellController {
             config.notes_dir = Some(dir.clone());
         }
 
-        let work_rect = monitor_work_rect(monitor);
-        let pill_origin =
-            config
-                .placement
-                .resolve_pill_origin(work_rect, metrics.pill_w, metrics.pill_h);
-        let (hwnd_origin, hwnd_size) = compute_collapsed_hwnd_bounds(
+        let initial_window = collapsed_window_rect_for(
             &config.placement,
             work_rect,
-            pill_origin,
             &metrics,
-            opts.split_bubble,
+            CollapsedVisualKind::Sliver,
         );
+        let hwnd_origin = (initial_window.left, initial_window.top);
+        let hwnd_size = (initial_window.width(), initial_window.height());
 
-        let mut panel = IslandPanel::new(&theme, opts.split_bubble);
+        let mut panel = IslandPanel::new(&theme);
         panel.apply_config(&config);
         if let Some(initial) = &opts.initial_text {
             panel.open_note_editor_with_text(initial);
@@ -403,7 +516,6 @@ impl ShellController {
             skip_config_persist,
             has_cli_pos_override: opts.initial_ratio.is_some(),
             has_cli_theme_override: opts.theme_mode.is_some() || opts.theme_file.is_some(),
-            has_cli_split_override: opts.split_bubble,
             update_url_override: opts.update_url.clone(),
             force_update_check_on_start: opts.check_update_now || opts.update_url.is_some(),
             modal_dialog_open: false,
@@ -413,12 +525,12 @@ impl ShellController {
             metrics,
             state: IslandState::Idle,
             visible: true,
-            split_bubble_enabled: opts.split_bubble,
-            pill_origin,
             hwnd_origin,
             hwnd_size,
             expanded_panel_offset_px: (metrics.pad as f32, metrics.pad as f32),
             drag: DragContext::default(),
+            alert_card_hovered: false,
+            sliver_blink: false,
             renderer: None,
             hotkeys: None,
             worker: None,
@@ -452,7 +564,7 @@ impl ShellController {
         self.apply_hotkeys(initial_hotkeys, false);
         self.apply_shell_theme(false);
         self.redraw_expanded_panel();
-        self.apply_collapsed_morph(false, 1.0);
+        self.apply_collapsed_state(hwnd, false);
         if self.bench.is_none() {
             set_timer(hwnd, TIMER_DAILY_UPDATE_POLL, DAILY_UPDATE_POLL_MS);
         }
@@ -513,7 +625,7 @@ impl ShellController {
             self.panel.set_status_toast(msg);
         } else if show_feedback {
             self.panel.set_status_toast(format!(
-                "快捷键：新建 {} / 显隐 {}",
+                "快捷键已更新并自动保存：新建 {} / 显隐 {}",
                 hotkeys.quick_new_note.display_label(),
                 hotkeys.toggle_island.display_label()
             ));
@@ -564,74 +676,309 @@ impl ShellController {
             })
     }
 
-    fn effective_pill_width_px(&self) -> i32 {
-        if self.total_active_alerts() == 0 {
-            self.metrics.pill_w
-        } else {
-            self.monitor
-                .dip_to_px(ALERT_PILL_WIDTH_DIP)
-                .max(self.metrics.pill_w)
+    fn collapsed_kind(&self) -> CollapsedVisualKind {
+        if self.drag.dragging || self.state == IslandState::Dragging {
+            return CollapsedVisualKind::Drag;
+        }
+        match self.state {
+            IslandState::Alert if self.top_pill_activity_summary().is_some() => {
+                CollapsedVisualKind::Alert
+            }
+            IslandState::Peek => CollapsedVisualKind::Hover,
+            _ => CollapsedVisualKind::Sliver,
         }
     }
 
-    fn effective_show_split_bubble(&self) -> bool {
-        (self.split_bubble_enabled || self.total_active_alerts() >= 2)
-            && !self.drag.dragging
-            && !self.state.is_expanded()
-    }
-
-    fn current_pill_origin(&self) -> (i32, i32) {
-        let pill_w = self.effective_pill_width_px();
-        if pill_w == self.metrics.pill_w {
-            return self.pill_origin;
-        }
-        // Center widened alert pill around the idle pill center while staying inside work area
+    fn collapsed_visual(&self) -> CollapsedVisual {
         let work = monitor_work_rect(self.monitor);
-        let center_x = self.pill_origin.0 + self.metrics.pill_w / 2;
-        let min_x = work.left + self.config.placement.edge_margin;
-        let max_x = (work.right - self.config.placement.edge_margin - pill_w).max(min_x);
-        let x = (center_x - pill_w / 2).clamp(min_x, max_x);
-        (x, self.pill_origin.1)
+        if self.state == IslandState::Dragging
+            && let Some((cx, cy)) = self.drag.free_center
+        {
+            let w = self.metrics.hover_length.max(40);
+            let h = self.metrics.hover_thickness.max(16);
+            let max_cx = (work.right - w / 2).max(work.left + w / 2);
+            let max_cy = (work.bottom - h / 2).max(work.top + h / 2);
+            let cx = cx.clamp(work.left + w / 2, max_cx);
+            let cy = cy.clamp(work.top + h / 2, max_cy);
+            let body = ScreenRect::new(cx - w / 2, cy - h / 2, cx - w / 2 + w, cy - h / 2 + h);
+            return CollapsedVisual {
+                kind: CollapsedVisualKind::Drag,
+                body,
+                radius_px: self.metrics.hover_radius(),
+                dock_side: DockSide::Top,
+                vertical: false,
+                free_floating: true,
+            };
+        }
+        collapsed_visual_for(
+            &self.config.placement,
+            work,
+            &self.metrics,
+            self.collapsed_kind(),
+        )
     }
 
-    fn sync_pill_alert_surface(&mut self, hwnd: HWND, animate: bool) {
-        let total_alerts = self.total_active_alerts();
-        let top_summary = self.top_pill_activity_summary();
-        let pill_w = self.effective_pill_width_px();
-        let pill_h = self.metrics.pill_h;
-        let dpi_scale = self.metrics.dpi_scale;
-        let theme = &self.theme;
+    fn collapsed_window_rect(&self, kind: CollapsedVisualKind) -> ScreenRect {
+        let work = monitor_work_rect(self.monitor);
+        if self.state == IslandState::Dragging && self.drag.free_center.is_some() {
+            let b = self.collapsed_visual().body;
+            return ScreenRect::new(b.left - 2, b.top - 2, b.right + 2, b.bottom + 2);
+        }
+        collapsed_window_rect_for(&self.config.placement, work, &self.metrics, kind)
+    }
 
-        if let Some(renderer) = self.renderer.as_mut() {
-            if let Some(summary) = &top_summary {
-                let _ = renderer.set_pill_alert(
+    fn update_collapsed_content(&mut self) {
+        let kind = self.collapsed_kind();
+        let visual = self.collapsed_visual();
+        let body = visual.body;
+        let scale = self.metrics.dpi_scale;
+        let theme = &self.theme;
+        let summary = self.top_pill_activity_summary();
+        let vertical = visual.vertical;
+        let blink = self.sliver_blink;
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        match kind {
+            CollapsedVisualKind::Sliver => {
+                let _ = renderer.set_collapsed_content(
                     true,
-                    pill_w as f32,
-                    pill_h as f32,
-                    dpi_scale,
-                    |dc, dwrite, w_dip, h_dip| {
-                        draw_collapsed_pill_alert(dc, dwrite, w_dip, h_dip, theme, summary)
+                    body.width() as f32,
+                    body.height() as f32,
+                    scale,
+                    |dc, _dwrite, w_dip, h_dip| {
+                        draw_sliver_eyes(dc, w_dip, h_dip, theme, vertical, blink)
                     },
                 );
-            } else {
-                let _ = renderer.set_pill_alert(false, 1.0, 1.0, dpi_scale, |_, _, _, _| Ok(()));
             }
-        }
-
-        if self.ui_log {
-            println!(
-                "PILL_ALERT_STATE active={} split={} title={:?}",
-                total_alerts,
-                self.effective_show_split_bubble(),
-                top_summary.as_ref().map(|s| s.title.as_str())
-            );
-        }
-
-        if !self.state.is_expanded() && !self.drag.dragging {
-            self.shrink_hwnd_to_pill_with_anim(hwnd, animate);
+            CollapsedVisualKind::Hover => {
+                let _ = renderer.set_collapsed_content(
+                    true,
+                    body.width() as f32,
+                    body.height() as f32,
+                    scale,
+                    |dc, dwrite, w_dip, h_dip| {
+                        draw_dock_hover_capsule(dc, dwrite, w_dip, h_dip, theme, vertical)
+                    },
+                );
+            }
+            CollapsedVisualKind::Alert => {
+                if let Some(summary) = &summary {
+                    let _ = renderer.set_collapsed_content(
+                        true,
+                        body.width() as f32,
+                        body.height() as f32,
+                        scale,
+                        |dc, dwrite, w_dip, h_dip| {
+                            draw_dock_alert_card(dc, dwrite, w_dip, h_dip, theme, summary)
+                        },
+                    );
+                } else {
+                    let _ =
+                        renderer.set_collapsed_content(false, 1.0, 1.0, scale, |_, _, _, _| Ok(()));
+                }
+            }
+            CollapsedVisualKind::Drag => {
+                let _ = renderer.set_collapsed_content(
+                    true,
+                    body.width() as f32,
+                    body.height() as f32,
+                    scale,
+                    |dc, _dwrite, w_dip, h_dip| {
+                        draw_sliver_eyes(dc, w_dip, h_dip, theme, false, false)
+                    },
+                );
+            }
         }
     }
 
+    fn apply_collapsed_state(&mut self, hwnd: HWND, animate: bool) {
+        if self.state.is_expanded() {
+            return;
+        }
+        let kind = self.collapsed_kind();
+        let desired = self.collapsed_window_rect(kind);
+        let current = ScreenRect::new(
+            self.hwnd_origin.0,
+            self.hwnd_origin.1,
+            self.hwnd_origin.0 + self.hwnd_size.0,
+            self.hwnd_origin.1 + self.hwnd_size.1,
+        );
+        let should_shrink_later = animate && current != desired && current.contains_rect(desired);
+        if should_shrink_later {
+            set_timer(hwnd, TIMER_SHRINK_HWND, DOCK_SHRINK_SETTLE_MS);
+        } else {
+            kill_timer(hwnd, TIMER_SHRINK_HWND);
+            if current != desired {
+                self.hwnd_origin = (desired.left, desired.top);
+                self.hwnd_size = (desired.width(), desired.height());
+                set_window_bounds(
+                    hwnd,
+                    desired.left,
+                    desired.top,
+                    desired.width(),
+                    desired.height(),
+                );
+                if let Some(renderer) = self.renderer.as_mut() {
+                    let _ =
+                        renderer.set_canvas_size(desired.width() as f32, desired.height() as f32);
+                }
+            }
+        }
+        self.update_collapsed_content();
+        self.apply_collapsed_morph(animate, 1.0);
+        self.sync_sliver_blink_timer(hwnd);
+        if self.ui_log && kind == CollapsedVisualKind::Sliver {
+            let body = self.collapsed_visual().body;
+            println!(
+                "DOCK_SLIVER_VISIBLE edge={:?} body=({},{},{},{}) tint_a={:.2} reason=apply_collapsed_state",
+                self.config.placement.edge,
+                body.left,
+                body.top,
+                body.right,
+                body.bottom,
+                self.theme.to_sliver_appearance().tint.a
+            );
+        }
+    }
+
+    fn sync_sliver_blink_timer(&mut self, hwnd: HWND) {
+        let is_sliver = !self.state.is_expanded()
+            && self.state != IslandState::Dragging
+            && self.collapsed_kind() == CollapsedVisualKind::Sliver;
+        if is_sliver {
+            if !self.sliver_blink {
+                set_timer(hwnd, TIMER_SLIVER_BLINK, SLIVER_BLINK_INTERVAL_MS);
+            }
+        } else {
+            kill_timer(hwnd, TIMER_SLIVER_BLINK);
+            kill_timer(hwnd, TIMER_SLIVER_BLINK_END);
+            self.sliver_blink = false;
+        }
+    }
+
+    fn schedule_alert_timeout(&self, hwnd: HWND) {
+        kill_timer(hwnd, TIMER_ALERT_AUTO_HIDE);
+        if self.state == IslandState::Alert && !self.alert_card_hovered && !self.drag.pointer_down {
+            let delay = self.theme.metrics.dock_alert_timeout_ms.max(1_000);
+            set_timer(hwnd, TIMER_ALERT_AUTO_HIDE, delay);
+        }
+    }
+
+    fn enter_alert_card(&mut self, hwnd: HWND, animate: bool) {
+        self.state = IslandState::Alert;
+        self.apply_collapsed_state(hwnd, animate);
+        self.schedule_alert_timeout(hwnd);
+        if self.ui_log {
+            println!(
+                "DOCK_ALERT_CARD_SHOWN title={:?}",
+                self.top_pill_activity_summary().map(|s| s.title)
+            );
+        }
+    }
+
+    fn handle_alert_change(&mut self, hwnd: HWND) {
+        let total = self.total_active_alerts();
+        if self.state.is_expanded() {
+            return;
+        }
+        if total > 0 {
+            if self.state == IslandState::Alert {
+                self.apply_collapsed_state(hwnd, true);
+                self.schedule_alert_timeout(hwnd);
+            } else if !self.drag.dragging && self.state != IslandState::Dragging {
+                self.enter_alert_card(hwnd, true);
+            }
+        } else if self.state == IslandState::Alert {
+            kill_timer(hwnd, TIMER_ALERT_AUTO_HIDE);
+            self.state = if self.alert_card_hovered {
+                IslandState::Peek
+            } else {
+                IslandState::Idle
+            };
+            self.apply_collapsed_state(hwnd, true);
+        } else if !self.drag.dragging && self.state != IslandState::Dragging {
+            self.apply_collapsed_state(hwnd, true);
+        }
+    }
+
+    fn alert_card_action_at(&self, screen_x: i32, screen_y: i32) -> Option<AlertCardAction> {
+        if self.state != IslandState::Alert {
+            return None;
+        }
+        let visual = self.collapsed_visual();
+        if visual.kind != CollapsedVisualKind::Alert {
+            return None;
+        }
+        let body = visual.body;
+        if screen_x < body.left
+            || screen_x > body.right
+            || screen_y < body.top
+            || screen_y > body.bottom
+        {
+            return None;
+        }
+        let scale = self.metrics.dpi_scale.max(0.5);
+        let pt = PointDip::new(
+            (screen_x - body.left) as f32 / scale,
+            (screen_y - body.top) as f32 / scale,
+        );
+        let width_dip = body.width() as f32 / scale;
+        let height_dip = body.height() as f32 / scale;
+        let (copy_rect, ignore_rect) = alert_card_button_rects(width_dip, height_dip);
+        let has_otp = self
+            .top_pill_activity_summary()
+            .is_some_and(|s| s.otp_code.is_some());
+        if has_otp && copy_rect.contains(pt) {
+            Some(AlertCardAction::Copy)
+        } else if ignore_rect.contains(pt) {
+            Some(AlertCardAction::Ignore)
+        } else {
+            None
+        }
+    }
+
+    fn perform_alert_card_action(&mut self, hwnd: HWND, action: AlertCardAction) {
+        match action {
+            AlertCardAction::Copy => {
+                if let Some(mail_id) = self
+                    .panel
+                    .active_mail_alerts()
+                    .first()
+                    .map(|m| m.id.clone())
+                {
+                    let update = self.panel.copy_mail_otp_by_id(hwnd, &mail_id);
+                    let _ = self.apply_panel_update(hwnd, update);
+                    if self.ui_log {
+                        println!("DOCK_CARD_ACTION action=copy id={mail_id}");
+                    }
+                }
+                self.schedule_alert_timeout(hwnd);
+            }
+            AlertCardAction::Ignore => {
+                let update = if let Some(mail_id) = self
+                    .panel
+                    .active_mail_alerts()
+                    .first()
+                    .map(|m| m.id.clone())
+                {
+                    self.panel.dismiss_mail_by_id(&mail_id)
+                } else if self.panel.active_update_notice().is_some() {
+                    self.panel.dismiss_update_notice()
+                } else {
+                    PanelUpdate::default()
+                };
+                let _ = self.apply_panel_update(hwnd, update);
+                if self.ui_log {
+                    println!("DOCK_CARD_ACTION action=ignore");
+                }
+                self.handle_alert_change(hwnd);
+                if self.state == IslandState::Alert {
+                    self.schedule_alert_timeout(hwnd);
+                }
+            }
+        }
+    }
     fn process_io_events(&mut self, hwnd: HWND) {
         let io_events = match self.worker.as_ref() {
             Some(worker) => worker.drain_events(),
@@ -657,8 +1004,14 @@ impl ShellController {
             match ev {
                 IoEvent::ConfigLoaded { mut config } => {
                     if !self.has_cli_pos_override {
-                        self.config.placement.x_ratio = config.placement.x_ratio;
-                        self.config.placement.y_ratio = config.placement.y_ratio;
+                        self.config.placement = config.placement;
+                        self.config.placement.edge_margin = self.metrics.edge_margin_px;
+                        let work_rect = monitor_work_rect(self.monitor);
+                        self.config.placement.migrate_legacy(
+                            work_rect,
+                            self.metrics.pill_w,
+                            self.metrics.pill_h,
+                        );
                         self.relocate_for_primary_monitor(hwnd);
                     }
                     // Reflect real HKCU Run registry state in the UI switch
@@ -672,10 +1025,6 @@ impl ShellController {
                     self.config.update_check_enabled = config.update_check_enabled;
                     self.config.last_update_check_unix = config.last_update_check_unix;
                     self.config.update_repo = config.update_repo.clone();
-                    if !self.has_cli_split_override {
-                        self.config.split_bubble = config.split_bubble;
-                        self.split_bubble_enabled = config.split_bubble;
-                    }
                     if self.mock_imap_server.is_none() {
                         self.config.mail_accounts = config.mail_accounts.clone();
                         self.panel.apply_mail_accounts(config.mail_accounts.clone());
@@ -847,7 +1196,7 @@ impl ShellController {
         }
 
         if alert_changed {
-            self.sync_pill_alert_surface(hwnd, true);
+            self.handle_alert_change(hwnd);
         }
         if need_redraw && self.state.is_expanded() {
             self.redraw_expanded_panel();
@@ -903,69 +1252,41 @@ impl ShellController {
         );
     }
 
-    fn apply_collapsed_morph(&mut self, animate: bool, hover_scale: f32) {
-        self.apply_shell_theme(false);
-        let pill_origin = self.current_pill_origin();
-        let pill_w = self.effective_pill_width_px();
-        let offset_x = (pill_origin.0 - self.hwnd_origin.0) as f32;
-        let offset_y = (pill_origin.1 - self.hwnd_origin.1) as f32;
+    fn apply_collapsed_morph(&mut self, animate: bool, _hover_scale: f32) {
+        let visual = self.collapsed_visual();
+        let appearance = match visual.kind {
+            CollapsedVisualKind::Sliver => self.theme.to_sliver_appearance(),
+            _ => self.theme.to_shell_appearance(false),
+        };
+        if let Some(renderer) = self.renderer.as_mut() {
+            let _ = renderer.apply_shell_appearance(appearance);
+        }
+        let offset_x = (visual.body.left - self.hwnd_origin.0) as f32;
+        let offset_y = (visual.body.top - self.hwnd_origin.1) as f32;
         let spring = self.theme.metrics.morph_spring;
-
-        let split_target =
-            self.compute_split_bubble_target(self.effective_show_split_bubble(), animate);
+        let dock_content_opacity = 1.0;
+        let dock_side = if visual.free_floating {
+            None
+        } else {
+            Some(visual.dock_side)
+        };
 
         if let Some(renderer) = self.renderer.as_mut() {
             let _ = renderer.apply_morph(
                 IslandMorphTarget {
                     offset_x,
                     offset_y,
-                    width: pill_w as f32,
-                    height: self.metrics.pill_h as f32,
-                    corner_radius: self.metrics.idle_radius(),
-                    hover_scale,
+                    width: visual.body.width() as f32,
+                    height: visual.body.height() as f32,
+                    corner_radius: visual.radius_px,
+                    dock_side,
+                    hover_scale: 1.0,
                     content_opacity: 0.0,
+                    dock_content_opacity,
                     animate,
                 },
                 spring,
             );
-            let _ = renderer.apply_split_bubble(split_target, spring);
-        }
-    }
-
-    fn compute_split_bubble_target(&self, visible: bool, animate: bool) -> SplitBubbleTarget {
-        let work_rect = monitor_work_rect(self.monitor);
-        let bubble_sz = self.metrics.split_bubble_size;
-        let pill_origin = self.current_pill_origin();
-        let pill_w = self.effective_pill_width_px();
-        let (bubble_rect, _side) = self.config.placement.compute_split_bubble_rect(
-            work_rect,
-            pill_origin,
-            (pill_w, self.metrics.pill_h),
-            (bubble_sz, bubble_sz),
-            self.metrics.split_bubble_gap,
-        );
-
-        let (ox, oy) = if visible {
-            (
-                (bubble_rect.left - self.hwnd_origin.0) as f32,
-                (bubble_rect.top - self.hwnd_origin.1) as f32,
-            )
-        } else {
-            // Tuck neatly inside the main pill center when hidden/merging
-            (
-                (pill_origin.0 - self.hwnd_origin.0 + (pill_w - bubble_sz) / 2) as f32,
-                (pill_origin.1 - self.hwnd_origin.1) as f32,
-            )
-        };
-
-        SplitBubbleTarget {
-            visible,
-            offset_x: ox,
-            offset_y: oy,
-            width: bubble_sz as f32,
-            height: bubble_sz as f32,
-            corner_radius: bubble_sz as f32 * 0.5,
-            animate,
         }
     }
 
@@ -994,7 +1315,7 @@ impl ShellController {
                 self.redraw_expanded_panel();
             }
         } else {
-            self.apply_collapsed_morph(false, 1.0);
+            self.apply_collapsed_state(hwnd, false);
             self.redraw_expanded_panel();
         }
 
@@ -1014,11 +1335,11 @@ impl ShellController {
                 let warn_count = report.warnings.len();
                 let toast = if warn_count == 0 {
                     format!(
-                        "已导入主题 {}",
+                        "已导入主题 {} 并自动保存",
                         path.file_name().unwrap_or_default().to_string_lossy()
                     )
                 } else {
-                    format!("已导入主题（{warn_count} 项回退）")
+                    format!("已导入主题（{warn_count} 项回退）并自动保存")
                 };
                 if self.ui_log {
                     println!(
@@ -1034,7 +1355,7 @@ impl ShellController {
                 self.theme_file = Some(path.clone());
                 self.config.theme_file = Some(path.clone());
                 self.config.theme_mode = mode_to_theme_pref(report.theme.mode);
-                self.panel.set_theme_file_input_path(Some(&path));
+                self.panel.set_current_theme_file(Some(&path));
                 self.switch_theme(hwnd, report.theme, Some(toast));
                 if persist {
                     self.persist_config_if_allowed();
@@ -1046,37 +1367,6 @@ impl ShellController {
                 self.redraw_expanded_panel();
             }
         }
-    }
-
-    fn reload_theme_toml(&mut self, hwnd: HWND) {
-        let candidate = self.find_theme_toml_path();
-        match candidate {
-            Some(path) => self.import_theme_from_path(hwnd, path, true),
-            None => {
-                self.panel
-                    .set_status_toast("未找到 theme.toml（可点击「选择」导入主题文件）");
-                self.redraw_expanded_panel();
-            }
-        }
-    }
-
-    fn find_theme_toml_path(&self) -> Option<PathBuf> {
-        if let Some(p) = &self.theme_file
-            && p.exists()
-        {
-            return Some(p.clone());
-        }
-        let cwd = PathBuf::from("theme.toml");
-        if cwd.exists() {
-            return Some(cwd);
-        }
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let p = PathBuf::from(appdata).join("Postnote").join("theme.toml");
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        None
     }
 
     fn apply_panel_update(&mut self, hwnd: HWND, update: PanelUpdate) -> bool {
@@ -1096,12 +1386,9 @@ impl ShellController {
                     self.switch_theme(
                         hwnd,
                         next,
-                        Some(format!("已切换至内置{}主题", mode.display_name())),
+                        Some(format!("已切换至内置{}主题并自动保存", mode.display_name())),
                     );
                     self.persist_config_if_allowed();
-                }
-                PanelCommand::ReloadThemeFile => {
-                    self.reload_theme_toml(hwnd);
                 }
                 PanelCommand::BrowseThemeFile => {
                     let init_dir = self
@@ -1111,35 +1398,20 @@ impl ShellController {
                         .or(self.theme_file.as_deref());
                     self.modal_dialog_open = true;
                     let picked =
-                        pick_toml_file(hwnd, "选择 Postnote 主题文件 (theme.toml)", init_dir);
+                        pick_toml_file(hwnd, "导入 Postnote 主题文件 (theme.toml)", init_dir);
                     self.modal_dialog_open = false;
                     if let Some(path) = picked {
                         self.import_theme_from_path(hwnd, path, true);
                     }
                     need_activate = true;
                 }
-                PanelCommand::ImportThemeFile(opt_path) => match opt_path {
-                    Some(path) => self.import_theme_from_path(hwnd, path, true),
-                    None => {
-                        self.config.theme_file = None;
-                        self.theme_file = None;
-                        self.panel.set_theme_file_input_path(None);
-                        let mode = theme_pref_to_mode(self.config.theme_mode);
-                        self.switch_theme(
-                            hwnd,
-                            Theme::from_mode(mode),
-                            Some("已恢复内置主题".to_string()),
-                        );
-                        self.persist_config_if_allowed();
-                    }
-                },
                 PanelCommand::SetAutoStart(enabled) => match set_autostart_enabled(enabled) {
                     Ok(()) => {
                         self.config.auto_start = enabled;
                         self.panel.set_status_toast(if enabled {
-                            "已开启开机自动启动（HKCU\\...\\Run）"
+                            "已开启「开机自动启动」并自动保存"
                         } else {
-                            "已关闭开机自动启动"
+                            "已关闭「开机自动启动」并自动保存"
                         });
                         if self.ui_log {
                             println!("AUTOSTART_SET enabled={enabled}");
@@ -1151,14 +1423,6 @@ impl ShellController {
                         self.panel.set_status_toast(err);
                     }
                 },
-                PanelCommand::SetSplitBubble(enabled) => {
-                    self.split_bubble_enabled = enabled;
-                    self.config.split_bubble = enabled;
-                    if self.ui_log {
-                        println!("SPLIT_BUBBLE enabled={enabled}");
-                    }
-                    self.persist_config_if_allowed();
-                }
                 PanelCommand::SetEditLock(enabled) => {
                     self.config.edit_lock = enabled;
                     self.persist_config_if_allowed();
@@ -1170,9 +1434,7 @@ impl ShellController {
                 PanelCommand::CheckForUpdates => {
                     self.trigger_update_check(true);
                 }
-                PanelCommand::DismissUpdateNotice => {
-                    self.sync_pill_alert_surface(hwnd, false);
-                }
+                PanelCommand::DismissUpdateNotice => {}
                 PanelCommand::BrowseNotesDir => {
                     let current = self
                         .config
@@ -1185,8 +1447,10 @@ impl ShellController {
                     if let Some(dir) = picked {
                         self.config.notes_dir = Some(dir.clone());
                         self.panel.set_notes_dir_input_path(Some(&dir));
-                        self.panel
-                            .set_status_toast(format!("便签目录已切换至 {}", dir.display()));
+                        self.panel.set_status_toast(format!(
+                            "便签目录已切换至 {} 并自动保存",
+                            dir.display()
+                        ));
                         if let Some(worker) = self.worker.as_ref() {
                             worker.send(IoCommand::SetNotesDir { dir });
                         }
@@ -1197,9 +1461,19 @@ impl ShellController {
                 PanelCommand::RequestWindowActivate => {
                     need_activate = true;
                 }
-                PanelCommand::SaveNote { id, body } => {
+                PanelCommand::SaveNote { id, body, category } => {
                     if let Some(worker) = self.worker.as_ref() {
-                        worker.send(IoCommand::SaveNote { id, body });
+                        worker.send(IoCommand::SaveNote { id, body, category });
+                    }
+                }
+                PanelCommand::RenameNoteCategory { from, to } => {
+                    if let Some(worker) = self.worker.as_ref() {
+                        worker.send(IoCommand::RenameCategory { from, to });
+                    }
+                }
+                PanelCommand::DeleteNoteCategory { name } => {
+                    if let Some(worker) = self.worker.as_ref() {
+                        worker.send(IoCommand::DeleteCategory { name });
                     }
                 }
                 PanelCommand::ToggleNoteTask {
@@ -1225,6 +1499,37 @@ impl ShellController {
                     self.apply_hotkeys(hk, true);
                     self.persist_config_if_allowed();
                 }
+                PanelCommand::SetMailOpenPreference {
+                    account_id,
+                    use_client,
+                } => {
+                    if let Some(acc) = self
+                        .config
+                        .mail_accounts
+                        .iter_mut()
+                        .find(|a| a.id == account_id)
+                    {
+                        acc.open_preference = if use_client {
+                            MailOpenPreference::Client
+                        } else {
+                            MailOpenPreference::Webmail
+                        };
+                        let updated = acc.clone();
+                        self.panel
+                            .apply_mail_accounts(self.config.mail_accounts.clone());
+                        if let Some(worker) = self.worker.as_ref() {
+                            worker.send(IoCommand::SaveMailAccount {
+                                account: updated,
+                                auth_code: None,
+                                config: self.config.clone(),
+                                path: self.config_path.clone(),
+                                persist_config: !self.skip_config_persist,
+                            });
+                        } else {
+                            self.persist_config_if_allowed();
+                        }
+                    }
+                }
                 PanelCommand::UpdateNotesDir(opt_dir) => {
                     self.config.notes_dir = opt_dir.clone();
                     let resolved = opt_dir.unwrap_or_else(default_notes_dir);
@@ -1237,13 +1542,11 @@ impl ShellController {
                     if let Some(mgr) = self.mail_manager.as_ref() {
                         mgr.mark_seen(&account_id, uid);
                     }
-                    self.sync_pill_alert_surface(hwnd, false);
                 }
                 PanelCommand::DismissMail { account_id, uid } => {
                     if self.ui_log {
                         println!("MAIL_DISMISSED_LOCAL account={account_id} uid={uid}");
                     }
-                    self.sync_pill_alert_surface(hwnd, false);
                 }
                 PanelCommand::SyncMailNow => {
                     if let Some(mgr) = self.mail_manager.as_ref() {
@@ -1285,7 +1588,6 @@ impl ShellController {
                             persist_config: !self.skip_config_persist,
                         });
                     }
-                    self.sync_pill_alert_surface(hwnd, false);
                 }
             }
         }
@@ -1305,36 +1607,21 @@ impl ShellController {
         kill_timer(hwnd, TIMER_COLLAPSE_DELAY);
         kill_timer(hwnd, TIMER_SHRINK_HWND);
         kill_timer(hwnd, TIMER_IDLE_TRIM);
+        kill_timer(hwnd, TIMER_ALERT_AUTO_HIDE);
+        kill_timer(hwnd, TIMER_SLIVER_BLINK);
+        kill_timer(hwnd, TIMER_SLIVER_BLINK_END);
+        self.sliver_blink = false;
 
         let work_rect = monitor_work_rect(self.monitor);
-        let (expanded_rect, dir) = self.config.placement.compute_expanded_rect(
+        let collapsed = self.collapsed_visual();
+        let cur_body = collapsed.body;
+        let (expanded_rect, dir) = self.config.placement.compute_expanded_rect_for_dock(
             work_rect,
-            self.pill_origin,
-            (self.metrics.pill_w, self.metrics.pill_h),
             (self.metrics.expanded_w, self.metrics.expanded_h),
         );
 
         let pad = self.metrics.pad;
-        let cur_pill_origin = self.current_pill_origin();
-        let cur_pill_w = self.effective_pill_width_px();
-        let pill_rect = ScreenRect::new(
-            cur_pill_origin.0,
-            cur_pill_origin.1,
-            cur_pill_origin.0 + cur_pill_w,
-            cur_pill_origin.1 + self.metrics.pill_h,
-        );
-        let mut union = expanded_rect.union(pill_rect);
-        if self.split_bubble_enabled || self.total_active_alerts() >= 2 {
-            let bsz = self.metrics.split_bubble_size;
-            let (bubble_rect, _) = self.config.placement.compute_split_bubble_rect(
-                work_rect,
-                cur_pill_origin,
-                (cur_pill_w, self.metrics.pill_h),
-                (bsz, bsz),
-                self.metrics.split_bubble_gap,
-            );
-            union = union.union(bubble_rect);
-        }
+        let union = expanded_rect.union(cur_body);
 
         let new_hwnd_left = union.left - pad;
         let new_hwnd_top = union.top - pad;
@@ -1353,8 +1640,8 @@ impl ShellController {
             let _ = renderer.set_canvas_size(new_hwnd_w as f32, new_hwnd_h as f32);
         }
 
-        // First snap the collapsed pill inside the newly grown HWND at the exact
-        // same screen coordinates so expanding has zero visual jump.
+        // First snap the collapsed dock body inside the newly grown HWND at the
+        // exact same screen coordinates so expanding has zero visual jump.
         if animate {
             self.apply_collapsed_morph(false, 1.0);
         }
@@ -1376,7 +1663,6 @@ impl ShellController {
         self.redraw_expanded_panel();
 
         let spring = self.theme.metrics.morph_spring;
-        let hide_split = self.compute_split_bubble_target(false, animate);
         if let Some(renderer) = self.renderer.as_mut() {
             let _ = renderer.apply_morph(
                 IslandMorphTarget {
@@ -1385,13 +1671,14 @@ impl ShellController {
                     width: expanded_rect.width() as f32,
                     height: expanded_rect.height() as f32,
                     corner_radius: self.metrics.expanded_radius,
+                    dock_side: None,
                     hover_scale: 1.0,
                     content_opacity: 1.0,
+                    dock_content_opacity: 0.0,
                     animate,
                 },
                 spring,
             );
-            let _ = renderer.apply_split_bubble(hide_split, spring);
         }
         self.sync_active_ime(hwnd);
 
@@ -1401,8 +1688,8 @@ impl ShellController {
                 "EXPAND dir={:?}/{:?} pill=({},{}) rect=({},{},{},{}) work=({},{},{},{}) clipped={} dpi={} scale={:.2}",
                 dir.horizontal,
                 dir.vertical,
-                self.pill_origin.0,
-                self.pill_origin.1,
+                cur_body.left,
+                cur_body.top,
                 expanded_rect.left,
                 expanded_rect.top,
                 expanded_rect.right,
@@ -1422,10 +1709,19 @@ impl ShellController {
         kill_timer(hwnd, TIMER_COLLAPSE_DELAY);
         kill_timer(hwnd, TIMER_CARET_BLINK);
         kill_timer(hwnd, TIMER_UI_ANIM);
+        kill_timer(hwnd, TIMER_ALERT_AUTO_HIDE);
 
-        // Commit or auto-discard active note editor before collapsing (Esc / outside click).
-        let commit_update = self.panel.commit_active_editor_on_exit();
+        // Commit or discard active note editor before collapsing (Esc / outside click).
+        let _ = self.panel.on_escape_key();
+        let settings_update = self.panel.commit_pending_settings();
+        let mut commit_update = self.panel.commit_active_editor_on_exit();
+        commit_update.commands.extend(settings_update.commands);
+        commit_update.redraw |= settings_update.redraw;
         let _ = self.apply_panel_update(hwnd, commit_update);
+        let esc_update = self.panel.take_pending_update();
+        if esc_update.redraw || !esc_update.commands.is_empty() {
+            let _ = self.apply_panel_update(hwnd, esc_update);
+        }
 
         {
             let dwrite = self.renderer.as_ref().and_then(|r| r.dwrite_factory());
@@ -1437,64 +1733,84 @@ impl ShellController {
                 self.metrics.dpi_scale,
             );
         }
-        self.state = IslandState::Idle;
+        self.alert_card_hovered = false;
+        self.state = if self.total_active_alerts() > 0 {
+            IslandState::Alert
+        } else {
+            IslandState::Idle
+        };
+        self.update_collapsed_content();
         self.apply_collapsed_morph(animate, 1.0);
+        self.sync_sliver_blink_timer(hwnd);
+        if self.state == IslandState::Alert {
+            self.schedule_alert_timeout(hwnd);
+        }
 
         if animate {
-            set_timer(hwnd, TIMER_SHRINK_HWND, 420);
+            set_timer(hwnd, TIMER_SHRINK_HWND, COLLAPSE_ANIM_SETTLE_MS);
         } else {
-            self.shrink_hwnd_to_pill(hwnd);
+            self.shrink_hwnd_to_collapsed(hwnd);
         }
         if self.bench.is_none() {
             set_timer(hwnd, TIMER_IDLE_TRIM, 1500);
         }
     }
 
-    fn shrink_hwnd_to_pill(&mut self, hwnd: HWND) {
-        self.shrink_hwnd_to_pill_with_anim(hwnd, false);
-    }
-
-    fn shrink_hwnd_to_pill_with_anim(&mut self, hwnd: HWND, animate: bool) {
+    fn shrink_hwnd_to_collapsed(&mut self, hwnd: HWND) {
         kill_timer(hwnd, TIMER_SHRINK_HWND);
         if self.state.is_expanded() {
             return;
         }
-        let work_rect = monitor_work_rect(self.monitor);
-        let show_split = self.effective_show_split_bubble();
-        let pill_origin = self.current_pill_origin();
-        let pill_w = self.effective_pill_width_px();
-        let (origin, size) = compute_collapsed_hwnd_bounds_sized(
-            &self.config.placement,
-            work_rect,
-            pill_origin,
-            pill_w,
-            &self.metrics,
-            show_split,
-        );
-        self.hwnd_origin = origin;
-        self.hwnd_size = size;
-        set_window_bounds(
-            hwnd,
+        let kind = self.collapsed_kind();
+        let desired = self.collapsed_window_rect(kind);
+        let current = ScreenRect::new(
             self.hwnd_origin.0,
             self.hwnd_origin.1,
-            self.hwnd_size.0,
-            self.hwnd_size.1,
+            self.hwnd_origin.0 + self.hwnd_size.0,
+            self.hwnd_origin.1 + self.hwnd_size.1,
         );
-        if let Some(renderer) = self.renderer.as_mut() {
-            let _ = renderer.set_canvas_size(self.hwnd_size.0 as f32, self.hwnd_size.1 as f32);
+        if current != desired {
+            self.hwnd_origin = (desired.left, desired.top);
+            self.hwnd_size = (desired.width(), desired.height());
+            set_window_bounds(
+                hwnd,
+                desired.left,
+                desired.top,
+                desired.width(),
+                desired.height(),
+            );
+            if let Some(renderer) = self.renderer.as_mut() {
+                let _ = renderer.set_canvas_size(desired.width() as f32, desired.height() as f32);
+            }
         }
-        let hover_scale = if self.state == IslandState::Peek {
-            self.theme.metrics.hover_scale
-        } else {
-            1.0
-        };
-        self.apply_collapsed_morph(animate, hover_scale);
+        self.update_collapsed_content();
+        self.apply_collapsed_morph(false, 1.0);
+        if self.ui_log && self.collapsed_kind() == CollapsedVisualKind::Sliver {
+            println!(
+                "DOCK_SLIVER_VISIBLE edge={:?} window=({},{},{},{}) reason=shrink_settle",
+                self.config.placement.edge,
+                self.hwnd_origin.0,
+                self.hwnd_origin.1,
+                self.hwnd_size.0,
+                self.hwnd_size.1
+            );
+        }
+        self.sync_sliver_blink_timer(hwnd);
+        // Idle memory target: once the window has settled back to a small docked
+        // shape, release transient WARP/DXGI graphics allocations immediately.
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.trim_graphics_memory();
+        }
     }
 
     fn relocate_for_primary_monitor(&mut self, hwnd: HWND) {
         self.monitor = primary_monitor_geometry();
         self.metrics = IslandMetrics::from_monitor(&self.theme.metrics, self.monitor);
         self.config.placement.edge_margin = self.metrics.edge_margin_px;
+        let work_rect = monitor_work_rect(self.monitor);
+        self.config
+            .placement
+            .migrate_legacy(work_rect, self.metrics.pill_w, self.metrics.pill_h);
         if let Some(renderer) = self.renderer.as_mut() {
             let _ = renderer.resize_content_surface(
                 self.metrics.expanded_w as f32,
@@ -1503,22 +1819,18 @@ impl ShellController {
         }
         self.panel.apply_theme(&self.theme);
 
-        let work_rect = monitor_work_rect(self.monitor);
-        self.pill_origin = self.config.placement.resolve_pill_origin(
-            work_rect,
-            self.metrics.pill_w,
-            self.metrics.pill_h,
-        );
         if self.state.is_expanded() {
             self.expand(hwnd, false);
         } else {
             self.redraw_expanded_panel();
-            self.shrink_hwnd_to_pill(hwnd);
+            self.apply_collapsed_state(hwnd, false);
         }
     }
 
     fn reset_position(&mut self, hwnd: HWND) {
         self.config.placement = IslandPlacement {
+            edge: DockEdge::Top,
+            along_ratio: 0.5,
             edge_margin: self.metrics.edge_margin_px,
             ..Default::default()
         };
@@ -1538,8 +1850,7 @@ impl ShellController {
             0 => {
                 print_memory_line("startup_idle", self.renderer.as_ref());
                 self.state = IslandState::Peek;
-                let scale = self.theme.metrics.hover_scale;
-                self.apply_collapsed_morph(true, scale);
+                self.apply_collapsed_state(hwnd, true);
                 set_timer(hwnd, TIMER_BENCH_STEP, 550);
             }
             1 => {
@@ -1600,65 +1911,30 @@ impl ShellController {
     }
 }
 
-fn compute_collapsed_hwnd_bounds(
-    placement: &IslandPlacement,
-    work_rect: ScreenRect,
-    pill_origin: (i32, i32),
-    metrics: &IslandMetrics,
-    show_split_bubble: bool,
-) -> ((i32, i32), (i32, i32)) {
-    compute_collapsed_hwnd_bounds_sized(
-        placement,
-        work_rect,
-        pill_origin,
-        metrics.pill_w,
-        metrics,
-        show_split_bubble,
-    )
-}
-
-fn compute_collapsed_hwnd_bounds_sized(
-    placement: &IslandPlacement,
-    work_rect: ScreenRect,
-    pill_origin: (i32, i32),
-    pill_w: i32,
-    metrics: &IslandMetrics,
-    show_split_bubble: bool,
-) -> ((i32, i32), (i32, i32)) {
-    let mut union = ScreenRect::new(
-        pill_origin.0,
-        pill_origin.1,
-        pill_origin.0 + pill_w,
-        pill_origin.1 + metrics.pill_h,
-    );
-    if show_split_bubble {
-        let bsz = metrics.split_bubble_size;
-        let (bubble_rect, _) = placement.compute_split_bubble_rect(
-            work_rect,
-            pill_origin,
-            (pill_w, metrics.pill_h),
-            (bsz, bsz),
-            metrics.split_bubble_gap,
-        );
-        union = union.union(bubble_rect);
-    }
-    let pad = metrics.pad;
-    (
-        (union.left - pad, union.top - pad),
-        (union.width() + pad * 2, union.height() + pad * 2),
-    )
-}
-
 struct SharedHandler(Rc<RefCell<ShellController>>);
 
 impl WindowEventHandler for SharedHandler {
     fn on_mouse_enter(&mut self, hwnd: HWND) {
         let mut ctrl = self.0.borrow_mut();
         kill_timer(hwnd, TIMER_COLLAPSE_DELAY);
-        if ctrl.state == IslandState::Idle {
-            ctrl.state = ctrl.state.on_hover_enter();
-            let scale = ctrl.theme.metrics.hover_scale;
-            ctrl.apply_collapsed_morph(true, scale);
+        if ctrl.state.is_expanded() {
+            ctrl.alert_card_hovered = true;
+            return;
+        }
+        ctrl.alert_card_hovered = true;
+        match ctrl.state {
+            IslandState::Idle => {
+                if ctrl.total_active_alerts() > 0 && !ctrl.drag.pointer_down {
+                    ctrl.enter_alert_card(hwnd, true);
+                } else if !ctrl.drag.pointer_down {
+                    ctrl.state = IslandState::Peek;
+                    ctrl.apply_collapsed_state(hwnd, true);
+                }
+            }
+            IslandState::Alert => {
+                kill_timer(hwnd, TIMER_ALERT_AUTO_HIDE);
+            }
+            _ => {}
         }
     }
 
@@ -1686,14 +1962,20 @@ impl WindowEventHandler for SharedHandler {
         }
 
         if !ctrl.drag.pointer_down {
+            if ctrl.state == IslandState::Alert {
+                ctrl.alert_card_hovered = true;
+                kill_timer(hwnd, TIMER_ALERT_AUTO_HIDE);
+            }
             return;
         }
         let dx = screen_x - ctrl.drag.start_screen.0;
         let dy = screen_y - ctrl.drag.start_screen.1;
         if !ctrl.drag.dragging && (dx.abs() > DRAG_THRESHOLD_PX || dy.abs() > DRAG_THRESHOLD_PX) {
             ctrl.drag.dragging = true;
+            ctrl.alert_card_hovered = false;
+            kill_timer(hwnd, TIMER_ALERT_AUTO_HIDE);
+            kill_timer(hwnd, TIMER_SHRINK_HWND);
             let was_expanded = ctrl.state.is_expanded();
-            ctrl.state = ctrl.state.on_drag_start();
             if was_expanded {
                 kill_timer(hwnd, TIMER_CARET_BLINK);
                 kill_timer(hwnd, TIMER_UI_ANIM);
@@ -1702,33 +1984,26 @@ impl WindowEventHandler for SharedHandler {
                 let dwrite = ctrl.renderer.as_ref().and_then(|r| r.dwrite_factory());
                 ctrl.panel
                     .focus_active_text(hwnd, false, dwrite, panel_off, scale);
-                ctrl.shrink_hwnd_to_pill(hwnd);
-            } else {
-                ctrl.shrink_hwnd_to_pill(hwnd);
-                ctrl.apply_collapsed_morph(true, 1.03);
             }
+            ctrl.state = IslandState::Dragging;
         }
 
         if ctrl.drag.dragging {
-            let raw_x = ctrl.drag.start_pill_origin.0 + dx;
-            let raw_y = ctrl.drag.start_pill_origin.1 + dy;
+            let raw_cx = ctrl.drag.start_body_center.0 + dx;
+            let raw_cy = ctrl.drag.start_body_center.1 + dy;
             let work_rect = monitor_work_rect(ctrl.monitor);
-            let pill_w = ctrl.metrics.pill_w;
-            let pill_h = ctrl.metrics.pill_h;
-            let snapped = ctrl
-                .config
-                .placement
-                .update_from_origin(raw_x, raw_y, work_rect, pill_w, pill_h);
-            ctrl.pill_origin = snapped;
-            let pad = ctrl.metrics.pad;
-            ctrl.hwnd_origin = (snapped.0 - pad, snapped.1 - pad);
-            set_window_bounds(
-                hwnd,
-                ctrl.hwnd_origin.0,
-                ctrl.hwnd_origin.1,
-                ctrl.hwnd_size.0,
-                ctrl.hwnd_size.1,
+            let w = ctrl.metrics.hover_length.max(40);
+            let h = ctrl.metrics.hover_thickness.max(16);
+            let free_cx = raw_cx.clamp(
+                work_rect.left + w / 2,
+                (work_rect.right - w / 2).max(work_rect.left + w / 2),
             );
+            let free_cy = raw_cy.clamp(
+                work_rect.top + h / 2,
+                (work_rect.bottom - h / 2).max(work_rect.top + h / 2),
+            );
+            ctrl.drag.free_center = Some((free_cx, free_cy));
+            ctrl.apply_collapsed_state(hwnd, false);
         }
     }
 
@@ -1737,10 +2012,14 @@ impl WindowEventHandler for SharedHandler {
         if ctrl.drag.dragging || ctrl.panel.is_capturing_pointer() {
             return;
         }
+        ctrl.alert_card_hovered = false;
         match ctrl.state {
             IslandState::Peek => {
                 ctrl.state = ctrl.state.on_hover_leave();
-                ctrl.apply_collapsed_morph(true, 1.0);
+                ctrl.apply_collapsed_state(hwnd, true);
+            }
+            IslandState::Alert => {
+                ctrl.schedule_alert_timeout(hwnd);
             }
             IslandState::Expanded => {
                 let update = ctrl.panel.on_mouse_leave();
@@ -1805,10 +2084,19 @@ impl WindowEventHandler for SharedHandler {
             }
 
             if !consumed {
+                let work_rect = monitor_work_rect(ctrl.monitor);
+                let start_center = if ctrl.state.is_expanded() {
+                    (screen_x, screen_y)
+                } else {
+                    let body = ctrl.collapsed_visual().body;
+                    (body.left + body.width() / 2, body.top + body.height() / 2)
+                };
+                let _ = work_rect;
                 ctrl.drag.pointer_down = true;
                 ctrl.drag.dragging = false;
                 ctrl.drag.start_screen = (screen_x, screen_y);
-                ctrl.drag.start_pill_origin = ctrl.pill_origin;
+                ctrl.drag.start_body_center = start_center;
+                ctrl.drag.free_center = None;
                 capture_mouse(hwnd);
             }
         }
@@ -1870,50 +2158,72 @@ impl WindowEventHandler for SharedHandler {
 
                 if ctrl.drag.dragging {
                     ctrl.drag.dragging = false;
-                    ctrl.state = ctrl.state.on_drag_end();
-                    ctrl.shrink_hwnd_to_pill(hwnd);
-                    ctrl.apply_collapsed_morph(true, 1.0);
+                    let free_center = ctrl
+                        .drag
+                        .free_center
+                        .take()
+                        .unwrap_or(ctrl.drag.start_body_center);
+                    let work_rect = monitor_work_rect(ctrl.monitor);
+                    ctrl.config.placement.snap_to_nearest_edge(
+                        work_rect,
+                        free_center.0,
+                        free_center.1,
+                    );
+                    ctrl.state = if ctrl.total_active_alerts() > 0 {
+                        IslandState::Alert
+                    } else {
+                        IslandState::Idle
+                    };
+                    let inside = client_x >= 0
+                        && client_y >= 0
+                        && client_x < ctrl.hwnd_size.0
+                        && client_y < ctrl.hwnd_size.1;
+                    ctrl.alert_card_hovered = ctrl.state == IslandState::Alert && inside;
+                    ctrl.apply_collapsed_state(hwnd, true);
+                    if ctrl.state == IslandState::Alert {
+                        ctrl.schedule_alert_timeout(hwnd);
+                    }
                     ctrl.persist_config_if_allowed();
+                    if ctrl.ui_log {
+                        println!(
+                            "DOCK_DRAGGED edge={:?} along={:.3} free_center=({},{})",
+                            ctrl.config.placement.edge,
+                            ctrl.config.placement.along_ratio,
+                            free_center.0,
+                            free_center.1
+                        );
+                    }
                 } else if !ctrl.state.is_expanded() {
-                    // Check whether the user clicked the secondary split bubble or an active alert pill
                     let click_screen_x = ctrl.hwnd_origin.0 + client_x;
                     let click_screen_y = ctrl.hwnd_origin.1 + client_y;
-                    let work_rect = monitor_work_rect(ctrl.monitor);
-                    let cur_origin = ctrl.current_pill_origin();
-                    let cur_w = ctrl.effective_pill_width_px();
-                    let bsz = ctrl.metrics.split_bubble_size;
-                    let (bubble_rect, _) = ctrl.config.placement.compute_split_bubble_rect(
-                        work_rect,
-                        cur_origin,
-                        (cur_w, ctrl.metrics.pill_h),
-                        (bsz, bsz),
-                        ctrl.metrics.split_bubble_gap,
-                    );
-                    let hit_split = ctrl.effective_show_split_bubble()
-                        && click_screen_x >= bubble_rect.left
-                        && click_screen_x <= bubble_rect.right
-                        && click_screen_y >= bubble_rect.top
-                        && click_screen_y <= bubble_rect.bottom;
-
-                    let target_mail_id = {
-                        let alerts = ctrl.panel.active_mail_alerts();
-                        if hit_split {
-                            alerts
-                                .get(1)
-                                .or_else(|| alerts.first())
-                                .map(|m| m.id.clone())
-                        } else {
-                            alerts.first().map(|m| m.id.clone())
-                        }
-                    };
-                    if let Some(mail_id) = target_mail_id {
-                        if ctrl.ui_log {
-                            println!("PILL_CLICK_OPEN_MAIL hit_split={hit_split} id={mail_id}");
-                        }
-                        ctrl.panel.open_mail_by_id(&mail_id);
+                    let mut handled_card_action = false;
+                    if let Some(action) = ctrl.alert_card_action_at(click_screen_x, click_screen_y)
+                    {
+                        ctrl.perform_alert_card_action(hwnd, action);
+                        handled_card_action = true;
                     }
-                    ctrl.expand(hwnd, true);
-                    need_activate = true;
+                    if !handled_card_action {
+                        let target_mail_id = ctrl
+                            .panel
+                            .active_mail_alerts()
+                            .first()
+                            .map(|m| m.id.clone());
+                        if let Some(mail_id) = target_mail_id {
+                            if ctrl.ui_log {
+                                println!("PILL_CLICK_OPEN_MAIL id={mail_id}");
+                            }
+                            ctrl.panel.open_mail_by_id(&mail_id);
+                        }
+                        if ctrl.ui_log {
+                            println!(
+                                "DOCK_CLICK_EXPAND edge={:?} kind={:?}",
+                                ctrl.config.placement.edge,
+                                ctrl.collapsed_kind()
+                            );
+                        }
+                        ctrl.expand(hwnd, true);
+                        need_activate = true;
+                    }
                 }
             }
         }
@@ -1922,9 +2232,19 @@ impl WindowEventHandler for SharedHandler {
         }
     }
 
-    fn on_rbutton_up(&mut self, hwnd: HWND) {
+    fn on_rbutton_up(&mut self, hwnd: HWND, client_x: i32, client_y: i32) {
         let mut ctrl = self.0.borrow_mut();
         if ctrl.state.is_expanded() {
+            let panel_off = ctrl.expanded_panel_offset_px;
+            let scale = ctrl.metrics.dpi_scale;
+            let (consumed, update) = ctrl
+                .panel
+                .on_right_click(client_x, client_y, panel_off, scale);
+            if consumed {
+                let _ = ctrl.apply_panel_update(hwnd, update);
+                ctrl.redraw_expanded_panel();
+                return;
+            }
             ctrl.collapse(hwnd, true);
         }
     }
@@ -1953,6 +2273,12 @@ impl WindowEventHandler for SharedHandler {
                 return false;
             }
             if ctrl.state.is_expanded() {
+                if ctrl.panel.on_escape_key() {
+                    let up = ctrl.panel.take_pending_update();
+                    let _ = ctrl.apply_panel_update(hwnd, up);
+                    ctrl.redraw_expanded_panel();
+                    return true;
+                }
                 ctrl.collapse(hwnd, true);
                 return true;
             }
@@ -1976,6 +2302,10 @@ impl WindowEventHandler for SharedHandler {
                 .on_key_down(hwnd, vk, mods, dwrite, panel_off, scale)
         };
         if handled {
+            let pending = ctrl.panel.take_pending_update();
+            if pending.redraw || !pending.commands.is_empty() || pending.log_event.is_some() {
+                let _ = ctrl.apply_panel_update(hwnd, pending);
+            }
             ctrl.restart_caret_blink(hwnd);
             ctrl.redraw_expanded_panel();
             if ctrl.ime_log {
@@ -2148,7 +2478,48 @@ impl WindowEventHandler for SharedHandler {
                 }
             }
             TIMER_SHRINK_HWND => {
-                ctrl.shrink_hwnd_to_pill(hwnd);
+                ctrl.shrink_hwnd_to_collapsed(hwnd);
+            }
+            TIMER_ALERT_AUTO_HIDE => {
+                kill_timer(hwnd, TIMER_ALERT_AUTO_HIDE);
+                if ctrl.state == IslandState::Alert
+                    && !ctrl.alert_card_hovered
+                    && !ctrl.drag.pointer_down
+                {
+                    ctrl.state = IslandState::Idle;
+                    ctrl.apply_collapsed_state(hwnd, true);
+                    if ctrl.ui_log {
+                        println!("DOCK_ALERT_CARD_AUTO_HIDE");
+                    }
+                }
+            }
+            TIMER_SLIVER_BLINK => {
+                kill_timer(hwnd, TIMER_SLIVER_BLINK);
+                if !ctrl.state.is_expanded()
+                    && ctrl.state != IslandState::Dragging
+                    && ctrl.collapsed_kind() == CollapsedVisualKind::Sliver
+                {
+                    ctrl.sliver_blink = true;
+                    ctrl.update_collapsed_content();
+                    if ctrl.ui_log {
+                        println!("SLIVER_BLINK phase=close duration_ms={SLIVER_BLINK_DURATION_MS}");
+                    }
+                    set_timer(hwnd, TIMER_SLIVER_BLINK_END, SLIVER_BLINK_DURATION_MS);
+                }
+            }
+            TIMER_SLIVER_BLINK_END => {
+                kill_timer(hwnd, TIMER_SLIVER_BLINK_END);
+                ctrl.sliver_blink = false;
+                if !ctrl.state.is_expanded()
+                    && ctrl.state != IslandState::Dragging
+                    && ctrl.collapsed_kind() == CollapsedVisualKind::Sliver
+                {
+                    ctrl.update_collapsed_content();
+                    if ctrl.ui_log {
+                        println!("SLIVER_BLINK phase=open next_ms={SLIVER_BLINK_INTERVAL_MS}");
+                    }
+                    set_timer(hwnd, TIMER_SLIVER_BLINK, SLIVER_BLINK_INTERVAL_MS);
+                }
             }
             TIMER_BENCH_STEP => {
                 let expanded_before = ctrl.state.is_expanded();
@@ -2341,11 +2712,14 @@ impl WindowEventHandler for SharedHandler {
                     ctrl.config.theme_mode = mode_to_theme_pref(next_mode);
                     ctrl.config.theme_file = None;
                     ctrl.theme_file = None;
-                    ctrl.panel.set_theme_file_input_path(None);
+                    ctrl.panel.set_current_theme_file(None);
                     ctrl.switch_theme(
                         hwnd,
                         Theme::from_mode(next_mode),
-                        Some(format!("已切换至内置{}主题", next_mode.display_name())),
+                        Some(format!(
+                            "已切换至内置{}主题并自动保存",
+                            next_mode.display_name()
+                        )),
                     );
                     ctrl.persist_config_if_allowed();
                 }
@@ -2467,6 +2841,12 @@ fn print_memory_line(stage: &str, renderer: Option<&CompositionIsland>) {
 }
 
 fn main() -> PlatformResult<()> {
+    let has_cli_args = std::env::args()
+        .skip(1)
+        .any(|a| a == "-h" || a.starts_with("--"));
+    if !cfg!(debug_assertions) && has_cli_args {
+        let _ = attach_parent_console();
+    }
     // Out-of-process crash dump helper mode: MUST run before any UI/COM/GPU initialization.
     if let Some(exit_code) = maybe_run_crash_dump_helper() {
         std::process::exit(exit_code);

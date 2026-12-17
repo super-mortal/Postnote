@@ -618,6 +618,7 @@ impl TextLayoutCache {
         pad_x_dip: f32,
         pad_y_dip: f32,
         corner_radius_dip: f32,
+        frameless: bool,
         scroll_x_dip: f32,
         scroll_y_dip: f32,
         focused: bool,
@@ -647,13 +648,15 @@ impl TextLayoutCache {
                 radiusX: corner_radius_dip,
                 radiusY: corner_radius_dip,
             };
-            dc.FillRoundedRectangle(&rounded, &bg_brush);
-            dc.DrawRoundedRectangle(
-                &rounded,
-                &border_brush,
-                if focused { 1.25 } else { 1.0 },
-                None,
-            );
+            if !frameless {
+                dc.FillRoundedRectangle(&rounded, &bg_brush);
+                dc.DrawRoundedRectangle(
+                    &rounded,
+                    &border_brush,
+                    if focused { 1.25 } else { 1.0 },
+                    None,
+                );
+            }
 
             // Clip text, selection, IME underlines, and caret to inner viewport.
             dc.PushAxisAlignedClip(

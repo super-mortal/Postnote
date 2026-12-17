@@ -66,7 +66,7 @@ pub trait WindowEventHandler {
         screen_x: i32,
         screen_y: i32,
     );
-    fn on_rbutton_up(&mut self, hwnd: HWND);
+    fn on_rbutton_up(&mut self, hwnd: HWND, client_x: i32, client_y: i32);
     fn on_mouse_wheel(&mut self, _hwnd: HWND, _client_x: i32, _client_y: i32, _delta: i16) {}
     fn is_ibeam_cursor_at(&self, _client_x: i32, _client_y: i32) -> bool {
         false
@@ -435,8 +435,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            let (cx, cy) = unpack_client_point(lparam);
             if let Ok(mut handler) = state.handler.try_borrow_mut() {
-                handler.on_rbutton_up(hwnd);
+                handler.on_rbutton_up(hwnd, cx, cy);
             }
             LRESULT(0)
         }

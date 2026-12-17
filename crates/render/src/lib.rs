@@ -6,7 +6,7 @@ mod composition;
 mod d2d_surface;
 
 pub use composition::{
-    CompositionIsland, IslandMorphTarget, RenderBackend, Rgba8, ShellAppearance, SplitBubbleTarget,
+    CompositionIsland, DockSide, IslandMorphTarget, RenderBackend, Rgba8, ShellAppearance,
     SpringParams,
 };
 pub use d2d_surface::draw_island_panel_chrome;

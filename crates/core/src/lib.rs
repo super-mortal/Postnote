@@ -22,9 +22,10 @@ pub use markdown::{
     parse_markdown, task_stats, toggle_task_checkbox,
 };
 pub use notes::{
-    BACKUPS_DIR_NAME, ConflictFile, DELETED_FILE_NAME, MAX_DAILY_BACKUPS, NOTES_FILE_NAME, Note,
-    NotesStore, StoreSnapshot, atomic_write, atomic_write_with_fault, is_sync_conflict_filename,
-    parse_notes_md, serialize_deleted_note_entry, serialize_notes_md, sort_notes_desc,
+    BACKUPS_DIR_NAME, ConflictFile, DEFAULT_CATEGORY, DELETED_FILE_NAME, MAX_DAILY_BACKUPS,
+    NOTES_FILE_NAME, Note, NotesStore, StoreSnapshot, atomic_write, atomic_write_with_fault,
+    is_sync_conflict_filename, normalize_category, parse_notes_md, serialize_deleted_note_entry,
+    serialize_notes_md, sort_notes_desc,
 };
 pub use otp::{OtpMatch, extract_otp, extract_otp_detailed};
 pub use time_util::{
@@ -79,13 +80,6 @@ impl ScreenRect {
     }
 }
 
-/// Which side of the main idle pill a secondary split activity bubble sits on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitBubbleSide {
-    Right,
-    Left,
-}
-
 /// Horizontal anchor direction when the island expands from idle pill to panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandHorizontal {
@@ -112,17 +106,57 @@ pub struct ExpandDirection {
     pub vertical: ExpandVertical,
 }
 
-/// Proportional position of the idle pill on the primary monitor.
+/// Screen edge the collapsed island docks to. The island can only rest on one
+/// of the four work-area edges (never floating in the middle of the screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DockEdge {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl DockEdge {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bottom" => Self::Bottom,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => Self::Top,
+        }
+    }
+
+    /// Whether the docked bar runs horizontally along the top/bottom edge.
+    pub const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+/// Edge-docked proportional placement of the island on the primary monitor.
 ///
-/// Storing ratios `[0.0, 1.0]` ensures the island stays in the expected visual
-/// spot across display resolution and DPI changes.
+/// The island always touches exactly one work-area edge. `along_ratio` is the
+/// normalized center `[0.0, 1.0]` along that edge, so the position scales with
+/// resolution and DPI changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IslandPlacement {
-    /// Normalized horizontal center `[0.0, 1.0]` within the available drag travel.
-    pub x_ratio: f32,
-    /// Normalized vertical position `[0.0, 1.0]` within the available drag travel.
-    pub y_ratio: f32,
-    /// Margin from screen edges in physical pixels.
+    /// Active docked screen edge.
+    pub edge: DockEdge,
+    /// Normalized center position `[0.0, 1.0]` along the docked edge.
+    pub along_ratio: f32,
+    /// Legacy free-position ratios loaded from pre-dock `settings.toml` files.
+    /// Migrated to the nearest edge on startup and cleared.
+    pub legacy_free: Option<(f32, f32)>,
+    /// Margin from screen edges in physical pixels (used by the expanded panel).
     pub edge_margin: i32,
     /// Magnetic snap threshold in physical pixels.
     pub snap_threshold: i32,
@@ -131,8 +165,9 @@ pub struct IslandPlacement {
 impl Default for IslandPlacement {
     fn default() -> Self {
         Self {
-            x_ratio: 0.5,
-            y_ratio: 0.0,
+            edge: DockEdge::Top,
+            along_ratio: 0.5,
+            legacy_free: None,
             edge_margin: 12,
             snap_threshold: 18,
         }
@@ -140,26 +175,157 @@ impl Default for IslandPlacement {
 }
 
 impl IslandPlacement {
-    /// Compute top-left position `(x, y)` of the idle pill given monitor bounds and pill size.
-    pub fn resolve_pill_origin(
-        &self,
-        monitor: ScreenRect,
-        pill_width: i32,
-        pill_height: i32,
-    ) -> (i32, i32) {
-        let min_x = monitor.left + self.edge_margin;
-        let max_x = (monitor.right - self.edge_margin - pill_width).max(min_x);
-        let min_y = monitor.top + self.edge_margin;
-        let max_y = (monitor.bottom - self.edge_margin - pill_height).max(min_y);
+    /// Convert a legacy free-floating normalized position into the nearest
+    /// docked edge (using actual monitor dimensions for accurate distances).
+    pub fn migrate_legacy(&mut self, work: ScreenRect, pill_width: i32, pill_height: i32) {
+        let Some((xr, yr)) = self.legacy_free.take() else {
+            return;
+        };
+        let min_x = work.left + self.edge_margin;
+        let max_x = (work.right - self.edge_margin - pill_width).max(min_x);
+        let min_y = work.top + self.edge_margin;
+        let max_y = (work.bottom - self.edge_margin - pill_height).max(min_y);
+        let x = min_x + ((max_x - min_x) as f32 * xr.clamp(0.0, 1.0)).round() as i32;
+        let y = min_y + ((max_y - min_y) as f32 * yr.clamp(0.0, 1.0)).round() as i32;
+        let cx = x + pill_width / 2;
+        let cy = y + pill_height / 2;
 
-        let x = min_x + ((max_x - min_x) as f32 * self.x_ratio.clamp(0.0, 1.0)).round() as i32;
-        let y = min_y + ((max_y - min_y) as f32 * self.y_ratio.clamp(0.0, 1.0)).round() as i32;
-        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+        let dist_left = (cx - work.left).max(0);
+        let dist_right = (work.right - cx).max(0);
+        let dist_top = (cy - work.top).max(0);
+        let dist_bottom = (work.bottom - cy).max(0);
+
+        let mut best = dist_top;
+        let mut edge = DockEdge::Top;
+        if dist_bottom < best {
+            best = dist_bottom;
+            edge = DockEdge::Bottom;
+        }
+        if dist_left < best {
+            best = dist_left;
+            edge = DockEdge::Left;
+        }
+        if dist_right < best {
+            edge = DockEdge::Right;
+        }
+        self.edge = edge;
+        self.along_ratio = self.ratio_for_center(work, cx, cy);
     }
 
-    /// Update normalized ratios from a raw dragged pill top-left position,
-    /// clamping to the primary monitor and applying magnetic snap to edges and
-    /// top-center.
+    fn ratio_for_center(&self, work: ScreenRect, cx: i32, cy: i32) -> f32 {
+        match self.edge {
+            DockEdge::Top | DockEdge::Bottom => {
+                if work.width() > 0 {
+                    ((cx - work.left) as f32 / work.width() as f32).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
+            }
+            DockEdge::Left | DockEdge::Right => {
+                if work.height() > 0 {
+                    ((cy - work.top) as f32 / work.height() as f32).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
+            }
+        }
+    }
+
+    /// Resolve the visible body rectangle for a docked bar of the given
+    /// perpendicular `thickness` and along-edge `length` (physical px).
+    ///
+    /// The returned rectangle is flush against the docked work-area edge.
+    pub fn resolve_dock_rect(&self, work: ScreenRect, thickness: i32, length: i32) -> ScreenRect {
+        let thickness = thickness.max(1);
+        let length = length.max(1);
+        let ratio = self.along_ratio.clamp(0.0, 1.0);
+        match self.edge {
+            DockEdge::Top | DockEdge::Bottom => {
+                let w = length.min(work.width().max(1));
+                let h = thickness.min(work.height().max(1));
+                let max_x = (work.right - w).max(work.left);
+                let center_x = work.left as f32 + work.width() as f32 * ratio;
+                let x = ((center_x - w as f32 * 0.5).round() as i32).clamp(work.left, max_x);
+                let y = match self.edge {
+                    DockEdge::Top => work.top,
+                    DockEdge::Bottom => (work.bottom - h).max(work.top),
+                    _ => unreachable!(),
+                };
+                ScreenRect::new(x, y, x + w, y + h)
+            }
+            DockEdge::Left | DockEdge::Right => {
+                let w = thickness.min(work.width().max(1));
+                let h = length.min(work.height().max(1));
+                let max_y = (work.bottom - h).max(work.top);
+                let center_y = work.top as f32 + work.height() as f32 * ratio;
+                let y = ((center_y - h as f32 * 0.5).round() as i32).clamp(work.top, max_y);
+                let x = match self.edge {
+                    DockEdge::Left => work.left,
+                    DockEdge::Right => (work.right - w).max(work.left),
+                    _ => unreachable!(),
+                };
+                ScreenRect::new(x, y, x + w, y + h)
+            }
+        }
+    }
+
+    /// Expand a docked visual body into the invisible mouse hit/window region:
+    /// at least `hit_thickness` physical px deep from the docked edge, while
+    /// covering the full visual along-edge span.
+    pub fn resolve_hit_rect(
+        &self,
+        work: ScreenRect,
+        body: ScreenRect,
+        hit_thickness: i32,
+    ) -> ScreenRect {
+        let hit_thickness = hit_thickness.max(1);
+        match self.edge {
+            DockEdge::Top => {
+                let bottom = body.bottom.max(work.top + hit_thickness).min(work.bottom);
+                ScreenRect::new(body.left, work.top, body.right, bottom.max(body.bottom))
+            }
+            DockEdge::Bottom => {
+                let top = body.top.min(work.bottom - hit_thickness).max(work.top);
+                ScreenRect::new(body.left, top.min(body.top), body.right, work.bottom)
+            }
+            DockEdge::Left => {
+                let right = body.right.max(work.left + hit_thickness).min(work.right);
+                ScreenRect::new(work.left, body.top, right.max(body.right), body.bottom)
+            }
+            DockEdge::Right => {
+                let left = body.left.min(work.right - hit_thickness).max(work.left);
+                ScreenRect::new(left.min(body.left), body.top, work.right, body.bottom)
+            }
+        }
+    }
+
+    /// Snap a free drag point (usually the dragged capsule center) to the
+    /// nearest work-area edge and update `edge` + `along_ratio`.
+    pub fn snap_to_nearest_edge(&mut self, work: ScreenRect, center_x: i32, center_y: i32) {
+        let dist_left = (center_x - work.left).abs();
+        let dist_right = (work.right - center_x).abs();
+        let dist_top = (center_y - work.top).abs();
+        let dist_bottom = (work.bottom - center_y).abs();
+
+        let mut best = dist_top;
+        let mut edge = DockEdge::Top;
+        if dist_bottom < best {
+            best = dist_bottom;
+            edge = DockEdge::Bottom;
+        }
+        if dist_left < best {
+            best = dist_left;
+            edge = DockEdge::Left;
+        }
+        if dist_right < best {
+            edge = DockEdge::Right;
+        }
+        self.edge = edge;
+        self.along_ratio = self.ratio_for_center(work, center_x, center_y);
+    }
+
+    /// Update placement from a raw dragged rect top-left position, always
+    /// snapping to the nearest edge. Returns the resolved docked top-left.
     pub fn update_from_origin(
         &mut self,
         raw_x: i32,
@@ -168,43 +334,76 @@ impl IslandPlacement {
         pill_width: i32,
         pill_height: i32,
     ) -> (i32, i32) {
-        let min_x = monitor.left + self.edge_margin;
-        let max_x = (monitor.right - self.edge_margin - pill_width).max(min_x);
-        let min_y = monitor.top + self.edge_margin;
-        let max_y = (monitor.bottom - self.edge_margin - pill_height).max(min_y);
+        let cx = raw_x + pill_width / 2;
+        let cy = raw_y + pill_height / 2;
+        self.snap_to_nearest_edge(monitor, cx, cy);
+        let thickness = pill_width.min(pill_height);
+        let length = pill_width.max(pill_height);
+        let rect = self.resolve_dock_rect(monitor, thickness, length);
+        (rect.left, rect.top)
+    }
 
-        let mut x = raw_x.clamp(min_x, max_x);
-        let mut y = raw_y.clamp(min_y, max_y);
+    /// Compute the expanded panel rectangle anchored near the docked edge,
+    /// clamped inside the work area with `edge_margin`.
+    pub fn compute_expanded_rect_for_dock(
+        &self,
+        work: ScreenRect,
+        expanded_size: (i32, i32),
+    ) -> (ScreenRect, ExpandDirection) {
+        let (ew, eh) = expanded_size;
+        let margin = self.edge_margin.max(0);
+        let min_x = work.left + margin;
+        let min_y = work.top + margin;
+        let max_x = (work.right - margin).max(min_x);
+        let max_y = (work.bottom - margin).max(min_y);
 
-        // Magnetic snap to horizontal center, left edge, and right edge.
-        let center_x = monitor.left + (monitor.width() - pill_width) / 2;
-        if (x - center_x).abs() <= self.snap_threshold {
-            x = center_x;
-        } else if (x - min_x).abs() <= self.snap_threshold {
-            x = min_x;
-        } else if (max_x - x).abs() <= self.snap_threshold {
-            x = max_x;
-        }
+        let ratio = self.along_ratio.clamp(0.0, 1.0);
+        let center_x = work.left as f32 + work.width() as f32 * ratio;
+        let center_y = work.top as f32 + work.height() as f32 * ratio;
 
-        // Magnetic snap to top and bottom edges.
-        if (y - min_y).abs() <= self.snap_threshold {
-            y = min_y;
-        } else if (max_y - y).abs() <= self.snap_threshold {
-            y = max_y;
-        }
-
-        self.x_ratio = if max_x > min_x {
-            (x - min_x) as f32 / (max_x - min_x) as f32
-        } else {
-            0.5
+        let (left, horizontal) = match self.edge {
+            DockEdge::Left => (min_x, ExpandHorizontal::Right),
+            DockEdge::Right => ((max_x - ew).max(min_x), ExpandHorizontal::Left),
+            DockEdge::Top | DockEdge::Bottom => {
+                let centered = (center_x - ew as f32 * 0.5).round() as i32;
+                if centered < min_x {
+                    (min_x, ExpandHorizontal::Right)
+                } else if centered + ew > max_x {
+                    ((max_x - ew).max(min_x), ExpandHorizontal::Left)
+                } else {
+                    (centered, ExpandHorizontal::Center)
+                }
+            }
         };
-        self.y_ratio = if max_y > min_y {
-            (y - min_y) as f32 / (max_y - min_y) as f32
-        } else {
-            0.0
+
+        let (top, vertical) = match self.edge {
+            DockEdge::Top => (min_y, ExpandVertical::Down),
+            DockEdge::Bottom => ((max_y - eh).max(min_y), ExpandVertical::Up),
+            DockEdge::Left | DockEdge::Right => {
+                let centered = (center_y - eh as f32 * 0.5).round() as i32;
+                if centered + eh > max_y {
+                    ((max_y - eh).max(min_y), ExpandVertical::Up)
+                } else {
+                    (centered.max(min_y), ExpandVertical::Down)
+                }
+            }
         };
 
-        (x, y)
+        let clamped_left = left.clamp(min_x, (max_x - ew).max(min_x));
+        let clamped_top = top.clamp(min_y, (max_y - eh).max(min_y));
+
+        (
+            ScreenRect::new(
+                clamped_left,
+                clamped_top,
+                clamped_left + ew,
+                clamped_top + eh,
+            ),
+            ExpandDirection {
+                horizontal,
+                vertical,
+            },
+        )
     }
 
     /// Determine expansion direction and clamped target rectangle so that the
@@ -259,46 +458,6 @@ impl IslandPlacement {
             },
         )
     }
-
-    /// Compute the screen rectangle and preferred side for a secondary multi-activity
-    /// split bubble next to the main idle pill. Flips to the left side automatically
-    /// when placing it on the right would clip past the monitor work-area edge.
-    pub fn compute_split_bubble_rect(
-        &self,
-        monitor: ScreenRect,
-        pill_origin: (i32, i32),
-        pill_size: (i32, i32),
-        bubble_size: (i32, i32),
-        gap_px: i32,
-    ) -> (ScreenRect, SplitBubbleSide) {
-        let (px, py) = pill_origin;
-        let (pw, ph) = pill_size;
-        let (bw, bh) = bubble_size;
-
-        let min_x = monitor.left + self.edge_margin;
-        let max_x = monitor.right - self.edge_margin;
-        let min_y = monitor.top + self.edge_margin;
-        let max_y = monitor.bottom - self.edge_margin;
-
-        let right_x = px + pw + gap_px;
-        let left_x = px - gap_px - bw;
-
-        let (x, side) = if right_x + bw <= max_x {
-            (right_x, SplitBubbleSide::Right)
-        } else if left_x >= min_x {
-            (left_x, SplitBubbleSide::Left)
-        } else {
-            (
-                right_x.clamp(min_x, (max_x - bw).max(min_x)),
-                SplitBubbleSide::Right,
-            )
-        };
-
-        let centered_y = py + (ph - bh) / 2;
-        let y = centered_y.clamp(min_y, (max_y - bh).max(min_y));
-
-        (ScreenRect::new(x, y, x + bw, y + bh), side)
-    }
 }
 
 /// Note header metadata (`<!-- note id=... updated=... -->`).
@@ -321,36 +480,192 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_placement_is_top_center() {
-        let monitor = ScreenRect::new(0, 0, 1920, 1080);
+    fn default_placement_docks_flush_to_top_center() {
+        let work = ScreenRect::new(0, 0, 1920, 1040);
         let placement = IslandPlacement::default();
-        let (x, y) = placement.resolve_pill_origin(monitor, 128, 34);
-        assert_eq!(x, (1920 - 128) / 2);
-        assert_eq!(y, 12);
+        assert_eq!(placement.edge, DockEdge::Top);
+        let rect = placement.resolve_dock_rect(work, 8, 132);
+        assert_eq!(rect.left, (1920 - 132) / 2);
+        assert_eq!(rect.top, work.top);
+        assert_eq!(rect.width(), 132);
+        assert_eq!(rect.height(), 8);
     }
 
     #[test]
-    fn magnetic_snap_pulls_near_center_and_top() {
-        let monitor = ScreenRect::new(0, 0, 1920, 1080);
-        let mut placement = IslandPlacement::default();
-        let center_x = (1920 - 128) / 2;
-        let (x, y) = placement.update_from_origin(center_x + 10, 20, monitor, 128, 34);
-        assert_eq!(x, center_x);
-        assert_eq!(y, 12);
-        assert!((placement.x_ratio - 0.5).abs() < 0.01);
-        assert!((placement.y_ratio - 0.0).abs() < 0.01);
+    fn all_four_edges_dock_flush_with_expected_orientation() {
+        let work = ScreenRect::new(0, 0, 1920, 1040);
+        for (edge, thickness, length) in [
+            (DockEdge::Top, 8, 132),
+            (DockEdge::Bottom, 8, 132),
+            (DockEdge::Left, 8, 132),
+            (DockEdge::Right, 8, 132),
+        ] {
+            let placement = IslandPlacement {
+                edge,
+                along_ratio: 0.5,
+                ..Default::default()
+            };
+            let rect = placement.resolve_dock_rect(work, thickness, length);
+            match edge {
+                DockEdge::Top => {
+                    assert_eq!(rect.top, work.top);
+                    assert_eq!((rect.width(), rect.height()), (132, 8));
+                }
+                DockEdge::Bottom => {
+                    assert_eq!(rect.bottom, work.bottom);
+                    assert_eq!((rect.width(), rect.height()), (132, 8));
+                }
+                DockEdge::Left => {
+                    assert_eq!(rect.left, work.left);
+                    assert_eq!((rect.width(), rect.height()), (8, 132));
+                }
+                DockEdge::Right => {
+                    assert_eq!(rect.right, work.right);
+                    assert_eq!((rect.width(), rect.height()), (8, 132));
+                }
+            }
+            assert!(work.contains_rect(rect));
+        }
     }
 
     #[test]
-    fn fractional_placement_scales_across_resolution_changes() {
+    fn dragging_always_snaps_to_nearest_edge_never_middle() {
+        let work = ScreenRect::new(0, 0, 1920, 1040);
         let mut placement = IslandPlacement::default();
-        let fhd = ScreenRect::new(0, 0, 1920, 1080);
-        // Within magnetic snap threshold of bottom-right corner (1780, 1034)
-        placement.update_from_origin(1780, 1025, fhd, 128, 34);
-        let uhd = ScreenRect::new(0, 0, 3840, 2160);
-        let (x, y) = placement.resolve_pill_origin(uhd, 128, 34);
-        assert_eq!(x, 3840 - 12 - 128);
-        assert_eq!(y, 2160 - 12 - 34);
+
+        // Dead center: vertical distance (520) < horizontal distance (960), so top/bottom wins.
+        placement.snap_to_nearest_edge(work, 960, 520);
+        assert!(placement.edge == DockEdge::Top || placement.edge == DockEdge::Bottom);
+        let rect = placement.resolve_dock_rect(work, 30, 120);
+        assert!(rect.top == work.top || rect.bottom == work.bottom);
+        assert!((placement.along_ratio - 0.5).abs() < 0.01);
+
+        // Near left edge, vertically middle -> left vertical dock.
+        placement.snap_to_nearest_edge(work, 40, 520);
+        assert_eq!(placement.edge, DockEdge::Left);
+        let rect = placement.resolve_dock_rect(work, 30, 120);
+        assert_eq!(rect.left, work.left);
+        assert_eq!(rect.width(), 30);
+        assert_eq!(rect.height(), 120);
+        assert!((placement.along_ratio - 0.5).abs() < 0.01);
+
+        // Near right edge lower area -> right dock with proportional along ratio.
+        placement.snap_to_nearest_edge(work, 1900, 780);
+        assert_eq!(placement.edge, DockEdge::Right);
+        let rect = placement.resolve_dock_rect(work, 30, 120);
+        assert_eq!(rect.right, work.right);
+        assert!((placement.along_ratio - 0.75).abs() < 0.01);
+    }
+
+    #[test]
+    fn along_edge_ratio_scales_across_resolution_changes() {
+        let fhd = ScreenRect::new(0, 0, 1920, 1040);
+        let uhd = ScreenRect::new(0, 0, 3840, 2080);
+        let mut placement = IslandPlacement {
+            edge: DockEdge::Top,
+            ..Default::default()
+        };
+        placement.snap_to_nearest_edge(fhd, 480, 10);
+        assert!((placement.along_ratio - 0.25).abs() < 0.01);
+
+        let rect = placement.resolve_dock_rect(uhd, 8, 132);
+        let center = rect.left + rect.width() / 2;
+        assert!((center as f32 / 3840.0 - 0.25).abs() < 0.01);
+        assert_eq!(rect.top, uhd.top);
+    }
+
+    #[test]
+    fn legacy_free_placement_migrates_to_nearest_edge() {
+        let work = ScreenRect::new(0, 0, 1920, 1040);
+
+        // Old center position -> migrates to an edge, never stays floating.
+        let mut center = IslandPlacement {
+            legacy_free: Some((0.5, 0.5)),
+            ..Default::default()
+        };
+        center.migrate_legacy(work, 132, 34);
+        assert!(center.legacy_free.is_none());
+        let rect = center.resolve_dock_rect(work, 8, 132);
+        assert!(
+            rect.top == work.top
+                || rect.bottom == work.bottom
+                || rect.left == work.left
+                || rect.right == work.right
+        );
+
+        // Old left-middle position -> left edge.
+        let mut left = IslandPlacement {
+            legacy_free: Some((0.0, 0.5)),
+            ..Default::default()
+        };
+        left.migrate_legacy(work, 132, 34);
+        assert_eq!(left.edge, DockEdge::Left);
+        assert!((left.along_ratio - 0.5).abs() < 0.05);
+
+        // Old top-center position -> top edge center.
+        let mut top = IslandPlacement {
+            legacy_free: Some((0.5, 0.0)),
+            ..Default::default()
+        };
+        top.migrate_legacy(work, 132, 34);
+        assert_eq!(top.edge, DockEdge::Top);
+        assert!((top.along_ratio - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn hit_rect_extends_at_least_24_to_32_dip_inward() {
+        let work = ScreenRect::new(0, 0, 1920, 1040);
+        for edge in [
+            DockEdge::Top,
+            DockEdge::Bottom,
+            DockEdge::Left,
+            DockEdge::Right,
+        ] {
+            let placement = IslandPlacement {
+                edge,
+                along_ratio: 0.5,
+                ..Default::default()
+            };
+            let body = placement.resolve_dock_rect(work, 8, 132);
+            let hit = placement.resolve_hit_rect(work, body, 28);
+            assert!(hit.contains_rect(body));
+            match edge {
+                DockEdge::Top => assert_eq!(hit.height(), 28),
+                DockEdge::Bottom => assert_eq!(hit.height(), 28),
+                DockEdge::Left => assert_eq!(hit.width(), 28),
+                DockEdge::Right => assert_eq!(hit.width(), 28),
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_rect_for_docked_edges_stays_inside_work_area() {
+        let work = ScreenRect::new(0, 0, 2560, 1528);
+        let placement_default = IslandPlacement {
+            edge_margin: 21,
+            ..Default::default()
+        };
+        let expanded = (665, 518);
+        for edge in [
+            DockEdge::Top,
+            DockEdge::Bottom,
+            DockEdge::Left,
+            DockEdge::Right,
+        ] {
+            for ratio in [0.0, 0.5, 1.0] {
+                let placement = IslandPlacement {
+                    edge,
+                    along_ratio: ratio,
+                    ..placement_default
+                };
+                let (rect, _dir) = placement.compute_expanded_rect_for_dock(work, expanded);
+                assert!(work.contains_rect(rect), "{edge:?} {ratio} -> {rect:?}");
+                assert!(rect.left >= work.left + 21);
+                assert!(rect.top >= work.top + 21);
+                assert!(rect.right <= work.right - 21);
+                assert!(rect.bottom <= work.bottom - 21);
+            }
+        }
     }
 
     #[test]
@@ -430,26 +745,5 @@ mod tests {
         assert_eq!(bc_dir.vertical, ExpandVertical::Up);
         assert!(monitor.contains_rect(bc_rect));
         assert_eq!(bc_rect.bottom, 1528 - 21);
-    }
-
-    #[test]
-    fn split_bubble_flips_to_left_near_right_edge() {
-        let monitor = ScreenRect::new(0, 0, 1920, 1080);
-        let placement = IslandPlacement::default();
-        let pill_sz = (132, 34);
-        let bubble_sz = (34, 34);
-
-        let (r_rect, r_side) =
-            placement.compute_split_bubble_rect(monitor, (12, 12), pill_sz, bubble_sz, 8);
-        assert_eq!(r_side, SplitBubbleSide::Right);
-        assert_eq!(r_rect.left, 12 + 132 + 8);
-        assert!(monitor.contains_rect(r_rect));
-
-        let right_pill = (1920 - 12 - 132, 12);
-        let (l_rect, l_side) =
-            placement.compute_split_bubble_rect(monitor, right_pill, pill_sz, bubble_sz, 8);
-        assert_eq!(l_side, SplitBubbleSide::Left);
-        assert_eq!(l_rect.right, right_pill.0 - 8);
-        assert!(monitor.contains_rect(l_rect));
     }
 }

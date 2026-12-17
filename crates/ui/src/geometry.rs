@@ -63,6 +63,13 @@ impl RectDip {
         pt.x >= self.left && pt.x <= self.right && pt.y >= self.top && pt.y <= self.bottom
     }
 
+    pub fn overlaps(&self, other: Self) -> bool {
+        self.left < other.right
+            && self.right > other.left
+            && self.top < other.bottom
+            && self.bottom > other.top
+    }
+
     pub fn inset(&self, dx: f32, dy: f32) -> Self {
         let left = self.left + dx;
         let top = self.top + dy;

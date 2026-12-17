@@ -7,6 +7,7 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use crate::color::Color;
 use crate::draw::{
     IconKind, TextAlign, draw_icon, draw_text, fill_rounded_rect, stroke_rounded_rect,
+    stroke_top_highlight,
 };
 use crate::geometry::{PointDip, RectDip};
 use crate::theme::Theme;
@@ -164,6 +165,14 @@ impl Button {
                 border,
                 1.0,
             )?;
+        }
+        // 1px top inner highlight gives controls the quiet Win11 raised feel.
+        if state != WidgetState::Disabled {
+            let highlight = match self.variant {
+                ButtonVariant::Primary => Color::from_rgb8_alpha(255, 255, 255, 0.20),
+                _ => theme.surface.card_highlight,
+            };
+            stroke_top_highlight(dc, self.rect, radius, highlight)?;
         }
 
         match (self.icon, self.label.is_empty()) {

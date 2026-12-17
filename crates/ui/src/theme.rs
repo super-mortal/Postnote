@@ -41,9 +41,13 @@ impl ThemeMode {
 /// Composition shell & Acrylic backdrop colors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShellColors {
-    /// Collapsed idle pill tint over Acrylic (v1 defaults to sleek dark pill).
+    /// Edge-docked idle sliver tint over Acrylic (stays obsidian in Light per v1 spec).
+    pub sliver_tint: Color,
+    /// Edge-docked idle sliver 1px luminous border.
+    pub sliver_border: Color,
+    /// Collapsed hover capsule / alert card tint over Acrylic.
     pub pill_tint: Color,
-    /// Collapsed idle pill 1px luminous border.
+    /// Collapsed hover capsule / alert card 1px luminous border.
     pub pill_border: Color,
     /// Expanded panel Acrylic tint RGB (combined with `acrylic_opacity`).
     pub acrylic_tint: Color,
@@ -53,12 +57,11 @@ pub struct ShellColors {
     pub panel_border: Color,
     /// Idle status indicator dot inside the collapsed pill.
     pub idle_dot: Color,
-    /// Secondary multi-activity split bubble tint.
-    pub split_bubble_tint: Color,
-    /// Secondary split bubble border.
-    pub split_bubble_border: Color,
-    /// Secondary split bubble highlight badge dot.
-    pub split_bubble_accent: Color,
+    /// Mist Porcelain Mica-style top sheen drawn inside the expanded panel
+    /// (fades to transparent around mid-height).
+    pub panel_sheen_top: Color,
+    /// Mist Porcelain Mica-style bottom shade drawn inside the expanded panel.
+    pub panel_sheen_bottom: Color,
 }
 
 /// Interior surfaces, cards, inputs, dividers, and scrollbars.
@@ -68,6 +71,8 @@ pub struct SurfaceColors {
     pub card_hover_bg: Color,
     pub card_selected_bg: Color,
     pub card_border: Color,
+    /// 1px top inner highlight on raised surfaces (cards, panel chrome, controls).
+    pub card_highlight: Color,
     pub input_bg: Color,
     pub input_border: Color,
     pub input_border_focus: Color,
@@ -113,6 +118,8 @@ pub struct StatusColors {
 pub struct ControlColors {
     pub tab_strip_bg: Color,
     pub tab_active_bg: Color,
+    /// Subtle hairline border framing the active tab pill (no blue fill).
+    pub tab_active_border: Color,
     pub tab_hover_bg: Color,
     pub button_secondary_bg: Color,
     pub button_secondary_hover: Color,
@@ -132,8 +139,6 @@ pub struct ControlColors {
 pub struct ThemeMetrics {
     pub pill_width_dip: f32,
     pub pill_height_dip: f32,
-    pub split_bubble_size_dip: f32,
-    pub split_bubble_gap_dip: f32,
     pub expanded_width_dip: f32,
     pub expanded_height_dip: f32,
     pub expanded_radius_dip: f32,
@@ -145,6 +150,24 @@ pub struct ThemeMetrics {
     pub body_font_size: f32,
     pub caption_font_size: f32,
     pub morph_spring: SpringParams,
+    /// Edge-docked idle sliver visual thickness (DIP).
+    pub dock_sliver_thickness_dip: f32,
+    /// Edge-docked idle sliver along-edge length (DIP).
+    pub dock_sliver_length_dip: f32,
+    /// Invisible hit region thickness measured inward from the docked edge (DIP).
+    pub dock_hit_thickness_dip: f32,
+    /// Hover compact capsule thickness (DIP).
+    pub dock_hover_thickness_dip: f32,
+    /// Hover compact capsule along-edge length (DIP).
+    pub dock_hover_length_dip: f32,
+    /// Alert/OTP card along-edge length (DIP).
+    pub dock_alert_length_dip: f32,
+    /// Alert/OTP card thickness (DIP).
+    pub dock_alert_thickness_dip: f32,
+    /// Alert/OTP card inner corner radius (DIP).
+    pub dock_alert_radius_dip: f32,
+    /// Auto-retract delay when an alert card receives no interaction (ms).
+    pub dock_alert_timeout_ms: u32,
 }
 
 impl Default for ThemeMetrics {
@@ -152,12 +175,10 @@ impl Default for ThemeMetrics {
         Self {
             pill_width_dip: 132.0,
             pill_height_dip: 34.0,
-            split_bubble_size_dip: 34.0,
-            split_bubble_gap_dip: 8.0,
             expanded_width_dip: 384.0,
             expanded_height_dip: 304.0,
-            expanded_radius_dip: 22.0,
-            card_radius_dip: 12.0,
+            expanded_radius_dip: 16.0,
+            card_radius_dip: 10.0,
             control_radius_dip: 8.0,
             canvas_pad_dip: 16.0,
             hover_scale: 1.07,
@@ -165,9 +186,18 @@ impl Default for ThemeMetrics {
             body_font_size: 12.5,
             caption_font_size: 10.5,
             morph_spring: SpringParams {
-                damping_ratio: 0.74,
+                damping_ratio: 0.90,
                 period_ms: 56,
             },
+            dock_sliver_thickness_dip: 8.0,
+            dock_sliver_length_dip: 76.0,
+            dock_hit_thickness_dip: 28.0,
+            dock_hover_thickness_dip: 30.0,
+            dock_hover_length_dip: 88.0,
+            dock_alert_length_dip: 288.0,
+            dock_alert_thickness_dip: 48.0,
+            dock_alert_radius_dip: 16.0,
+            dock_alert_timeout_ms: 9_000,
         }
     }
 }
@@ -201,144 +231,153 @@ pub struct ThemeLoadReport {
 }
 
 impl Theme {
-    /// Built-in **Dark** theme (Dynamic Island Obsidian + Sky Blue Accent).
+    /// Built-in **Dark** theme — "雾瓷 / Mist Porcelain": Mica layered surfaces,
+    /// restrained Windows 11 cobalt accent, 16 / 10 / 8 radius ladder.
     pub fn dark() -> Self {
         Self {
             name: "内置深色".to_string(),
             mode: ThemeMode::Dark,
             shell: ShellColors {
-                pill_tint: Color::from_rgba8(14, 15, 21, 224),
-                pill_border: Color::from_rgba8(255, 255, 255, 46),
-                acrylic_tint: Color::from_rgb8(16, 18, 26),
-                acrylic_opacity: 0.84,
-                panel_border: Color::from_rgba8(255, 255, 255, 48),
-                idle_dot: Color::from_rgba8(56, 189, 248, 232),
-                split_bubble_tint: Color::from_rgba8(14, 15, 21, 226),
-                split_bubble_border: Color::from_rgba8(255, 255, 255, 52),
-                split_bubble_accent: Color::from_rgba8(251, 146, 60, 245),
+                sliver_tint: Color::from_rgba8(23, 24, 30, 240),
+                sliver_border: Color::from_rgba8(255, 255, 255, 44),
+                pill_tint: Color::from_rgba8(23, 24, 30, 240),
+                pill_border: Color::from_rgba8(255, 255, 255, 44),
+                acrylic_tint: Color::from_rgb8(30, 30, 35),
+                acrylic_opacity: 0.90,
+                panel_border: Color::from_rgba8(255, 255, 255, 26),
+                idle_dot: Color::from_rgba8(76, 194, 255, 240),
+                panel_sheen_top: Color::from_rgba8(255, 255, 255, 15),
+                panel_sheen_bottom: Color::from_rgba8(0, 0, 0, 26),
             },
             surface: SurfaceColors {
-                card_bg: Color::from_rgb8_alpha(255, 255, 255, 0.055),
-                card_hover_bg: Color::from_rgb8_alpha(255, 255, 255, 0.095),
-                card_selected_bg: Color::from_rgb8_alpha(56, 189, 248, 0.16),
-                card_border: Color::from_rgb8_alpha(255, 255, 255, 0.09),
-                input_bg: Color::from_rgb8_alpha(255, 255, 255, 0.07),
-                input_border: Color::from_rgb8_alpha(255, 255, 255, 0.14),
-                input_border_focus: Color::from_rgb8_alpha(56, 189, 248, 0.78),
+                card_bg: Color::from_rgb8_alpha(255, 255, 255, 0.06),
+                card_hover_bg: Color::from_rgb8_alpha(255, 255, 255, 0.10),
+                card_selected_bg: Color::from_rgb8_alpha(76, 194, 255, 0.12),
+                card_border: Color::from_rgb8_alpha(255, 255, 255, 0.085),
+                card_highlight: Color::from_rgb8_alpha(255, 255, 255, 0.075),
+                input_bg: Color::from_rgb8_alpha(0, 0, 0, 0.24),
+                input_border: Color::from_rgb8_alpha(255, 255, 255, 0.10),
+                input_border_focus: Color::from_rgb8_alpha(76, 194, 255, 0.78),
                 input_disabled_bg: Color::from_rgb8_alpha(255, 255, 255, 0.03),
-                divider: Color::from_rgb8_alpha(255, 255, 255, 0.10),
+                divider: Color::from_rgb8_alpha(255, 255, 255, 0.075),
                 scrollbar_track: Color::from_rgb8_alpha(255, 255, 255, 0.04),
-                scrollbar_thumb: Color::from_rgb8_alpha(255, 255, 255, 0.24),
-                scrollbar_thumb_hover: Color::from_rgb8_alpha(255, 255, 255, 0.42),
+                scrollbar_thumb: Color::from_rgb8_alpha(255, 255, 255, 0.20),
+                scrollbar_thumb_hover: Color::from_rgb8_alpha(255, 255, 255, 0.36),
             },
             text: TextColors {
-                primary: Color::from_rgb8_alpha(244, 247, 254, 0.96),
-                secondary: Color::from_rgb8_alpha(203, 213, 225, 0.86),
-                muted: Color::from_rgb8_alpha(148, 163, 184, 0.78),
-                placeholder: Color::from_rgb8_alpha(148, 163, 184, 0.56),
-                on_accent: Color::from_rgb8_alpha(10, 14, 22, 0.98),
-                disabled: Color::from_rgb8_alpha(148, 163, 184, 0.42),
+                primary: Color::from_rgb8_alpha(243, 243, 246, 0.98),
+                secondary: Color::from_rgb8_alpha(194, 195, 205, 0.92),
+                muted: Color::from_rgb8_alpha(152, 153, 166, 0.92),
+                placeholder: Color::from_rgb8_alpha(152, 153, 166, 0.56),
+                on_accent: Color::from_rgba8(0, 37, 53, 250),
+                disabled: Color::from_rgb8_alpha(102, 103, 113, 0.90),
             },
             accent: AccentColors {
-                primary: Color::from_rgb8(56, 189, 248),
-                hover: Color::from_rgb8(96, 206, 252),
-                pressed: Color::from_rgb8(14, 165, 233),
-                soft_bg: Color::from_rgb8_alpha(56, 189, 248, 0.22),
-                border: Color::from_rgb8_alpha(56, 189, 248, 0.52),
+                primary: Color::from_rgb8(76, 194, 255),
+                hover: Color::from_rgb8(107, 210, 255),
+                pressed: Color::from_rgb8(43, 175, 232),
+                soft_bg: Color::from_rgb8_alpha(76, 194, 255, 0.14),
+                border: Color::from_rgb8_alpha(76, 194, 255, 0.38),
             },
             status: StatusColors {
-                success: Color::from_rgb8(52, 211, 153),
-                warning: Color::from_rgb8(251, 191, 36),
-                danger: Color::from_rgb8(248, 113, 113),
-                info: Color::from_rgb8(96, 165, 250),
+                success: Color::from_rgb8(108, 203, 95),
+                warning: Color::from_rgb8(242, 184, 75),
+                danger: Color::from_rgb8(255, 138, 138),
+                info: Color::from_rgb8(76, 194, 255),
             },
             control: ControlColors {
-                tab_strip_bg: Color::from_rgb8_alpha(255, 255, 255, 0.06),
-                tab_active_bg: Color::from_rgb8_alpha(56, 189, 248, 0.26),
-                tab_hover_bg: Color::from_rgb8_alpha(255, 255, 255, 0.11),
-                button_secondary_bg: Color::from_rgb8_alpha(255, 255, 255, 0.09),
-                button_secondary_hover: Color::from_rgb8_alpha(255, 255, 255, 0.15),
-                button_secondary_pressed: Color::from_rgb8_alpha(255, 255, 255, 0.06),
-                button_secondary_border: Color::from_rgb8_alpha(255, 255, 255, 0.14),
-                button_disabled_bg: Color::from_rgb8_alpha(255, 255, 255, 0.04),
+                tab_strip_bg: Color::from_rgb8_alpha(255, 255, 255, 0.055),
+                tab_active_bg: Color::from_rgb8_alpha(255, 255, 255, 0.11),
+                tab_active_border: Color::from_rgb8_alpha(255, 255, 255, 0.10),
+                tab_hover_bg: Color::from_rgb8_alpha(255, 255, 255, 0.075),
+                button_secondary_bg: Color::from_rgb8_alpha(255, 255, 255, 0.06),
+                button_secondary_hover: Color::from_rgb8_alpha(255, 255, 255, 0.105),
+                button_secondary_pressed: Color::from_rgb8_alpha(255, 255, 255, 0.04),
+                button_secondary_border: Color::from_rgb8_alpha(255, 255, 255, 0.085),
+                button_disabled_bg: Color::from_rgb8_alpha(255, 255, 255, 0.035),
                 switch_track_off: Color::from_rgb8_alpha(255, 255, 255, 0.18),
                 switch_track_off_hover: Color::from_rgb8_alpha(255, 255, 255, 0.26),
-                switch_track_on: Color::from_rgb8(56, 189, 248),
-                switch_track_on_hover: Color::from_rgb8(96, 206, 252),
+                switch_track_on: Color::from_rgb8(76, 194, 255),
+                switch_track_on_hover: Color::from_rgb8(107, 210, 255),
                 switch_thumb: Color::from_rgb8(255, 255, 255),
-                switch_disabled_track: Color::from_rgb8_alpha(255, 255, 255, 0.08),
+                switch_disabled_track: Color::from_rgb8_alpha(255, 255, 255, 0.07),
             },
             metrics: ThemeMetrics::default(),
         }
     }
 
-    /// Built-in **Light** theme (Win11 Frosted Acrylic Pearl + Ocean Blue Accent).
+    /// Built-in **Light** theme — "雾瓷 / Mist Porcelain": soft pearl Mica surfaces,
+    /// white lifted cards and the Win11 cobalt accent.
     pub fn light() -> Self {
         Self {
             name: "内置浅色".to_string(),
             mode: ThemeMode::Light,
             shell: ShellColors {
-                // Keep idle pill crisp obsidian per v1 spec #30, while expanded panel uses bright acrylic.
-                pill_tint: Color::from_rgba8(18, 20, 28, 224),
-                pill_border: Color::from_rgba8(255, 255, 255, 64),
-                acrylic_tint: Color::from_rgb8(246, 248, 252),
-                acrylic_opacity: 0.88,
-                panel_border: Color::from_rgba8(15, 23, 42, 34),
-                idle_dot: Color::from_rgba8(14, 165, 233, 240),
-                split_bubble_tint: Color::from_rgba8(18, 20, 28, 226),
-                split_bubble_border: Color::from_rgba8(255, 255, 255, 64),
-                split_bubble_accent: Color::from_rgba8(249, 115, 22, 245),
+                // Mockup 03: Light idle sliver uses a pearl-white glass strip with
+                // cobalt eyes; hover capsule / alert card share the same light surface.
+                sliver_tint: Color::from_rgba8(250, 251, 253, 242),
+                sliver_border: Color::from_rgba8(15, 23, 42, 36),
+                pill_tint: Color::from_rgba8(251, 252, 254, 240),
+                pill_border: Color::from_rgba8(15, 23, 42, 28),
+                acrylic_tint: Color::from_rgb8(246, 247, 249),
+                acrylic_opacity: 0.92,
+                panel_border: Color::from_rgba8(15, 23, 42, 26),
+                idle_dot: Color::from_rgba8(0, 103, 192, 240),
+                panel_sheen_top: Color::from_rgba8(255, 255, 255, 178),
+                panel_sheen_bottom: Color::from_rgba8(15, 23, 42, 10),
             },
             surface: SurfaceColors {
-                card_bg: Color::from_rgb8_alpha(255, 255, 255, 0.68),
-                card_hover_bg: Color::from_rgb8_alpha(255, 255, 255, 0.88),
-                card_selected_bg: Color::from_rgb8_alpha(2, 132, 199, 0.14),
-                card_border: Color::from_rgb8_alpha(15, 23, 42, 0.09),
-                input_bg: Color::from_rgb8_alpha(255, 255, 255, 0.82),
-                input_border: Color::from_rgb8_alpha(15, 23, 42, 0.16),
-                input_border_focus: Color::from_rgb8_alpha(2, 132, 199, 0.85),
+                card_bg: Color::from_rgb8_alpha(255, 255, 255, 0.82),
+                card_hover_bg: Color::from_rgb8_alpha(255, 255, 255, 0.95),
+                card_selected_bg: Color::from_rgb8_alpha(0, 103, 192, 0.075),
+                card_border: Color::from_rgb8_alpha(15, 23, 42, 0.075),
+                card_highlight: Color::from_rgb8_alpha(255, 255, 255, 0.90),
+                input_bg: Color::from_rgb8_alpha(255, 255, 255, 0.92),
+                input_border: Color::from_rgb8_alpha(15, 23, 42, 0.10),
+                input_border_focus: Color::from_rgb8_alpha(0, 103, 192, 0.85),
                 input_disabled_bg: Color::from_rgb8_alpha(15, 23, 42, 0.04),
-                divider: Color::from_rgb8_alpha(15, 23, 42, 0.10),
+                divider: Color::from_rgb8_alpha(15, 23, 42, 0.075),
                 scrollbar_track: Color::from_rgb8_alpha(15, 23, 42, 0.05),
-                scrollbar_thumb: Color::from_rgb8_alpha(15, 23, 42, 0.24),
-                scrollbar_thumb_hover: Color::from_rgb8_alpha(15, 23, 42, 0.42),
+                scrollbar_thumb: Color::from_rgb8_alpha(15, 23, 42, 0.20),
+                scrollbar_thumb_hover: Color::from_rgb8_alpha(15, 23, 42, 0.34),
             },
             text: TextColors {
-                primary: Color::from_rgb8_alpha(15, 23, 42, 0.95),
-                secondary: Color::from_rgb8_alpha(51, 65, 85, 0.88),
-                muted: Color::from_rgb8_alpha(100, 116, 139, 0.86),
-                placeholder: Color::from_rgb8_alpha(100, 116, 139, 0.62),
+                primary: Color::from_rgb8_alpha(25, 26, 31, 0.98),
+                secondary: Color::from_rgb8_alpha(67, 70, 82, 0.95),
+                muted: Color::from_rgb8_alpha(106, 110, 122, 0.92),
+                placeholder: Color::from_rgb8_alpha(106, 110, 122, 0.62),
                 on_accent: Color::from_rgb8_alpha(255, 255, 255, 0.98),
-                disabled: Color::from_rgb8_alpha(100, 116, 139, 0.46),
+                disabled: Color::from_rgb8_alpha(169, 172, 182, 0.90),
             },
             accent: AccentColors {
-                primary: Color::from_rgb8(2, 132, 199),
-                hover: Color::from_rgb8(3, 105, 161),
-                pressed: Color::from_rgb8(7, 89, 133),
-                soft_bg: Color::from_rgb8_alpha(2, 132, 199, 0.14),
-                border: Color::from_rgb8_alpha(2, 132, 199, 0.44),
+                primary: Color::from_rgb8(0, 103, 192),
+                hover: Color::from_rgb8(25, 117, 197),
+                pressed: Color::from_rgb8(0, 90, 158),
+                soft_bg: Color::from_rgb8_alpha(0, 103, 192, 0.09),
+                border: Color::from_rgb8_alpha(0, 103, 192, 0.32),
             },
             status: StatusColors {
-                success: Color::from_rgb8(16, 185, 129),
-                warning: Color::from_rgb8(217, 119, 6),
-                danger: Color::from_rgb8(220, 38, 38),
-                info: Color::from_rgb8(37, 99, 235),
+                success: Color::from_rgb8(15, 123, 15),
+                warning: Color::from_rgb8(157, 93, 0),
+                danger: Color::from_rgb8(196, 43, 28),
+                info: Color::from_rgb8(0, 103, 192),
             },
             control: ControlColors {
-                tab_strip_bg: Color::from_rgb8_alpha(15, 23, 42, 0.06),
-                tab_active_bg: Color::from_rgb8_alpha(2, 132, 199, 0.16),
-                tab_hover_bg: Color::from_rgb8_alpha(15, 23, 42, 0.09),
-                button_secondary_bg: Color::from_rgb8_alpha(255, 255, 255, 0.78),
+                tab_strip_bg: Color::from_rgb8_alpha(15, 23, 42, 0.045),
+                tab_active_bg: Color::from_rgb8_alpha(255, 255, 255, 0.92),
+                tab_active_border: Color::from_rgb8_alpha(15, 23, 42, 0.08),
+                tab_hover_bg: Color::from_rgb8_alpha(15, 23, 42, 0.07),
+                button_secondary_bg: Color::from_rgb8_alpha(255, 255, 255, 0.82),
                 button_secondary_hover: Color::from_rgb8_alpha(255, 255, 255, 0.96),
                 button_secondary_pressed: Color::from_rgb8_alpha(15, 23, 42, 0.08),
-                button_secondary_border: Color::from_rgb8_alpha(15, 23, 42, 0.13),
+                button_secondary_border: Color::from_rgb8_alpha(15, 23, 42, 0.10),
                 button_disabled_bg: Color::from_rgb8_alpha(15, 23, 42, 0.05),
-                switch_track_off: Color::from_rgb8_alpha(15, 23, 42, 0.22),
-                switch_track_off_hover: Color::from_rgb8_alpha(15, 23, 42, 0.30),
-                switch_track_on: Color::from_rgb8(2, 132, 199),
-                switch_track_on_hover: Color::from_rgb8(3, 105, 161),
+                switch_track_off: Color::from_rgb8_alpha(15, 23, 42, 0.20),
+                switch_track_off_hover: Color::from_rgb8_alpha(15, 23, 42, 0.28),
+                switch_track_on: Color::from_rgb8(0, 103, 192),
+                switch_track_on_hover: Color::from_rgb8(25, 117, 197),
                 switch_thumb: Color::from_rgb8(255, 255, 255),
-                switch_disabled_track: Color::from_rgb8_alpha(15, 23, 42, 0.10),
+                switch_disabled_track: Color::from_rgb8_alpha(15, 23, 42, 0.08),
             },
             metrics: ThemeMetrics::default(),
         }
@@ -370,10 +409,15 @@ impl Theme {
             tint,
             border,
             idle_dot: self.shell.idle_dot.to_rgba8(),
-            split_bubble_tint: self.shell.split_bubble_tint.to_rgba8(),
-            split_bubble_border: self.shell.split_bubble_border.to_rgba8(),
-            split_bubble_accent: self.shell.split_bubble_accent.to_rgba8(),
         }
+    }
+
+    /// Derive the edge-docked idle sliver appearance (obsidian in both presets).
+    pub fn to_sliver_appearance(&self) -> ShellAppearance {
+        let mut appearance = self.to_shell_appearance(false);
+        appearance.tint = self.shell.sliver_tint.to_rgba8();
+        appearance.border = self.shell.sliver_border.to_rgba8();
+        appearance
     }
 
     /// Convert theme tokens into an `EditorPalette` for `SelfDrawnEditor` & `TextInput`.
@@ -436,6 +480,20 @@ impl Theme {
                     }
                 }
                 // [shell]
+                "shell.sliver_tint" => apply_color(
+                    &mut theme.shell.sliver_tint,
+                    &raw_val,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "shell.sliver_border" => apply_color(
+                    &mut theme.shell.sliver_border,
+                    &raw_val,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
                 "shell.pill_tint" => apply_color(
                     &mut theme.shell.pill_tint,
                     &raw_val,
@@ -480,22 +538,21 @@ impl Theme {
                     line_no,
                     &mut warnings,
                 ),
-                "shell.split_bubble_tint" => apply_color(
-                    &mut theme.shell.split_bubble_tint,
+                // Removed split-bubble theme tokens stay silently ignored for old theme.toml files.
+                "shell.split_bubble_tint"
+                | "shell.split_bubble_border"
+                | "shell.split_bubble_accent"
+                | "metrics.split_bubble_size_dip"
+                | "metrics.split_bubble_gap_dip" => {}
+                "shell.panel_sheen_top" => apply_color(
+                    &mut theme.shell.panel_sheen_top,
                     &raw_val,
                     &full_key,
                     line_no,
                     &mut warnings,
                 ),
-                "shell.split_bubble_border" => apply_color(
-                    &mut theme.shell.split_bubble_border,
-                    &raw_val,
-                    &full_key,
-                    line_no,
-                    &mut warnings,
-                ),
-                "shell.split_bubble_accent" => apply_color(
-                    &mut theme.shell.split_bubble_accent,
+                "shell.panel_sheen_bottom" => apply_color(
+                    &mut theme.shell.panel_sheen_bottom,
                     &raw_val,
                     &full_key,
                     line_no,
@@ -525,6 +582,13 @@ impl Theme {
                 ),
                 "surface.card_border" => apply_color(
                     &mut theme.surface.card_border,
+                    &raw_val,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "surface.card_highlight" => apply_color(
+                    &mut theme.surface.card_highlight,
                     &raw_val,
                     &full_key,
                     line_no,
@@ -704,6 +768,13 @@ impl Theme {
                 ),
                 "control.tab_active_bg" => apply_color(
                     &mut theme.control.tab_active_bg,
+                    &raw_val,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "control.tab_active_border" => apply_color(
+                    &mut theme.control.tab_active_border,
                     &raw_val,
                     &full_key,
                     line_no,
@@ -911,6 +982,87 @@ impl Theme {
                     line_no,
                     &mut warnings,
                 ),
+                "metrics.dock_sliver_thickness_dip" => apply_f32_range(
+                    &mut theme.metrics.dock_sliver_thickness_dip,
+                    &raw_val,
+                    4.0,
+                    24.0,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "metrics.dock_sliver_length_dip" => apply_f32_range(
+                    &mut theme.metrics.dock_sliver_length_dip,
+                    &raw_val,
+                    56.0,
+                    220.0,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "metrics.dock_hit_thickness_dip" => apply_f32_range(
+                    &mut theme.metrics.dock_hit_thickness_dip,
+                    &raw_val,
+                    20.0,
+                    40.0,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "metrics.dock_hover_thickness_dip" => apply_f32_range(
+                    &mut theme.metrics.dock_hover_thickness_dip,
+                    &raw_val,
+                    20.0,
+                    56.0,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "metrics.dock_hover_length_dip" => apply_f32_range(
+                    &mut theme.metrics.dock_hover_length_dip,
+                    &raw_val,
+                    72.0,
+                    220.0,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "metrics.dock_alert_length_dip" => apply_f32_range(
+                    &mut theme.metrics.dock_alert_length_dip,
+                    &raw_val,
+                    200.0,
+                    420.0,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "metrics.dock_alert_thickness_dip" => apply_f32_range(
+                    &mut theme.metrics.dock_alert_thickness_dip,
+                    &raw_val,
+                    36.0,
+                    72.0,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "metrics.dock_alert_radius_dip" => apply_f32_range(
+                    &mut theme.metrics.dock_alert_radius_dip,
+                    &raw_val,
+                    0.0,
+                    28.0,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
+                "metrics.dock_alert_timeout_ms" => apply_u32_range(
+                    &mut theme.metrics.dock_alert_timeout_ms,
+                    &raw_val,
+                    2_000,
+                    30_000,
+                    &full_key,
+                    line_no,
+                    &mut warnings,
+                ),
                 _ => {
                     warnings.push(format!("第 {line_no} 行: 已忽略未知字段 `{full_key}`"));
                 }
@@ -933,109 +1085,284 @@ impl Theme {
     }
 
     /// Serialize this theme to a clean, human-editable `theme.toml` string.
+    ///
+    /// Exporting the full Mist Porcelain token set is additive: older 1.0.0
+    /// `theme.toml` files that omit the new keys keep loading via the selected
+    /// `base` preset, and unknown keys remain non-fatal warnings.
     pub fn to_toml_string(&self) -> String {
-        format!(
-            "# Postnote v1 主题配置文件（纯数据配置，缺失字段自动回退到内置主题）\n\
-[meta]\n\
-name = \"{}\"\n\
-base = \"{}\"\n\
-\n\
-[shell]\n\
-pill_tint = \"{}\"\n\
-pill_border = \"{}\"\n\
-acrylic_tint = \"{}\"\n\
-acrylic_opacity = {:.2}\n\
-panel_border = \"{}\"\n\
-idle_dot = \"{}\"\n\
-split_bubble_tint = \"{}\"\n\
-split_bubble_border = \"{}\"\n\
-split_bubble_accent = \"{}\"\n\
-\n\
-[surface]\n\
-card_bg = \"{}\"\n\
-card_hover_bg = \"{}\"\n\
-card_selected_bg = \"{}\"\n\
-card_border = \"{}\"\n\
-input_bg = \"{}\"\n\
-input_border = \"{}\"\n\
-input_border_focus = \"{}\"\n\
-divider = \"{}\"\n\
-scrollbar_thumb = \"{}\"\n\
-scrollbar_thumb_hover = \"{}\"\n\
-\n\
-[text]\n\
-primary = \"{}\"\n\
-secondary = \"{}\"\n\
-muted = \"{}\"\n\
-placeholder = \"{}\"\n\
-on_accent = \"{}\"\n\
-\n\
-[accent]\n\
-primary = \"{}\"\n\
-hover = \"{}\"\n\
-pressed = \"{}\"\n\
-soft_bg = \"{}\"\n\
-border = \"{}\"\n\
-\n\
-[status]\n\
-success = \"{}\"\n\
-warning = \"{}\"\n\
-danger = \"{}\"\n\
-info = \"{}\"\n\
-\n\
-[control]\n\
-tab_active_bg = \"{}\"\n\
-switch_track_on = \"{}\"\n\
-switch_thumb = \"{}\"\n\
-\n\
-[metrics]\n\
-expanded_width_dip = {:.1}\n\
-expanded_height_dip = {:.1}\n\
-expanded_radius_dip = {:.1}\n\
-body_font_size = {:.1}\n",
-            escape_toml_str(&self.name),
-            self.mode.as_str(),
-            self.shell.pill_tint.to_hex_rgba(),
-            self.shell.pill_border.to_hex_rgba(),
-            self.shell.acrylic_tint.to_hex_rgba(),
-            self.shell.acrylic_opacity,
-            self.shell.panel_border.to_hex_rgba(),
-            self.shell.idle_dot.to_hex_rgba(),
-            self.shell.split_bubble_tint.to_hex_rgba(),
-            self.shell.split_bubble_border.to_hex_rgba(),
-            self.shell.split_bubble_accent.to_hex_rgba(),
-            self.surface.card_bg.to_hex_rgba(),
-            self.surface.card_hover_bg.to_hex_rgba(),
-            self.surface.card_selected_bg.to_hex_rgba(),
-            self.surface.card_border.to_hex_rgba(),
-            self.surface.input_bg.to_hex_rgba(),
-            self.surface.input_border.to_hex_rgba(),
-            self.surface.input_border_focus.to_hex_rgba(),
-            self.surface.divider.to_hex_rgba(),
-            self.surface.scrollbar_thumb.to_hex_rgba(),
-            self.surface.scrollbar_thumb_hover.to_hex_rgba(),
-            self.text.primary.to_hex_rgba(),
-            self.text.secondary.to_hex_rgba(),
-            self.text.muted.to_hex_rgba(),
-            self.text.placeholder.to_hex_rgba(),
-            self.text.on_accent.to_hex_rgba(),
-            self.accent.primary.to_hex_rgba(),
-            self.accent.hover.to_hex_rgba(),
-            self.accent.pressed.to_hex_rgba(),
-            self.accent.soft_bg.to_hex_rgba(),
-            self.accent.border.to_hex_rgba(),
-            self.status.success.to_hex_rgba(),
-            self.status.warning.to_hex_rgba(),
-            self.status.danger.to_hex_rgba(),
-            self.status.info.to_hex_rgba(),
-            self.control.tab_active_bg.to_hex_rgba(),
-            self.control.switch_track_on.to_hex_rgba(),
-            self.control.switch_thumb.to_hex_rgba(),
-            self.metrics.expanded_width_dip,
-            self.metrics.expanded_height_dip,
-            self.metrics.expanded_radius_dip,
-            self.metrics.body_font_size,
-        )
+        let mut out = String::new();
+        out.push_str("# Postnote v1 主题配置文件（纯数据配置，缺失字段自动回退到内置主题）\n");
+        out.push_str("[meta]\n");
+        out.push_str(&format!("name = \"{}\"\n", escape_toml_str(&self.name)));
+        out.push_str(&format!("base = \"{}\"\n\n", self.mode.as_str()));
+
+        out.push_str("[shell]\n");
+        out.push_str(&format!(
+            "sliver_tint = \"{}\"\n",
+            self.shell.sliver_tint.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "sliver_border = \"{}\"\n",
+            self.shell.sliver_border.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "pill_tint = \"{}\"\n",
+            self.shell.pill_tint.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "pill_border = \"{}\"\n",
+            self.shell.pill_border.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "acrylic_tint = \"{}\"\n",
+            self.shell.acrylic_tint.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "acrylic_opacity = {:.2}\n",
+            self.shell.acrylic_opacity
+        ));
+        out.push_str(&format!(
+            "panel_border = \"{}\"\n",
+            self.shell.panel_border.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "idle_dot = \"{}\"\n",
+            self.shell.idle_dot.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "panel_sheen_top = \"{}\"\n",
+            self.shell.panel_sheen_top.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "panel_sheen_bottom = \"{}\"\n\n",
+            self.shell.panel_sheen_bottom.to_hex_rgba()
+        ));
+
+        out.push_str("[surface]\n");
+        out.push_str(&format!(
+            "card_bg = \"{}\"\n",
+            self.surface.card_bg.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "card_hover_bg = \"{}\"\n",
+            self.surface.card_hover_bg.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "card_selected_bg = \"{}\"\n",
+            self.surface.card_selected_bg.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "card_border = \"{}\"\n",
+            self.surface.card_border.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "card_highlight = \"{}\"\n",
+            self.surface.card_highlight.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "input_bg = \"{}\"\n",
+            self.surface.input_bg.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "input_border = \"{}\"\n",
+            self.surface.input_border.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "input_border_focus = \"{}\"\n",
+            self.surface.input_border_focus.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "input_disabled_bg = \"{}\"\n",
+            self.surface.input_disabled_bg.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "divider = \"{}\"\n",
+            self.surface.divider.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "scrollbar_track = \"{}\"\n",
+            self.surface.scrollbar_track.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "scrollbar_thumb = \"{}\"\n",
+            self.surface.scrollbar_thumb.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "scrollbar_thumb_hover = \"{}\"\n\n",
+            self.surface.scrollbar_thumb_hover.to_hex_rgba()
+        ));
+
+        out.push_str("[text]\n");
+        out.push_str(&format!(
+            "primary = \"{}\"\n",
+            self.text.primary.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "secondary = \"{}\"\n",
+            self.text.secondary.to_hex_rgba()
+        ));
+        out.push_str(&format!("muted = \"{}\"\n", self.text.muted.to_hex_rgba()));
+        out.push_str(&format!(
+            "placeholder = \"{}\"\n",
+            self.text.placeholder.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "on_accent = \"{}\"\n",
+            self.text.on_accent.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "disabled = \"{}\"\n\n",
+            self.text.disabled.to_hex_rgba()
+        ));
+
+        out.push_str("[accent]\n");
+        out.push_str(&format!(
+            "primary = \"{}\"\n",
+            self.accent.primary.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "hover = \"{}\"\n",
+            self.accent.hover.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "pressed = \"{}\"\n",
+            self.accent.pressed.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "soft_bg = \"{}\"\n",
+            self.accent.soft_bg.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "border = \"{}\"\n\n",
+            self.accent.border.to_hex_rgba()
+        ));
+
+        out.push_str("[status]\n");
+        out.push_str(&format!(
+            "success = \"{}\"\n",
+            self.status.success.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "warning = \"{}\"\n",
+            self.status.warning.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "danger = \"{}\"\n",
+            self.status.danger.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "info = \"{}\"\n\n",
+            self.status.info.to_hex_rgba()
+        ));
+
+        out.push_str("[control]\n");
+        out.push_str(&format!(
+            "tab_strip_bg = \"{}\"\n",
+            self.control.tab_strip_bg.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "tab_active_bg = \"{}\"\n",
+            self.control.tab_active_bg.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "tab_active_border = \"{}\"\n",
+            self.control.tab_active_border.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "button_secondary_bg = \"{}\"\n",
+            self.control.button_secondary_bg.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "button_secondary_border = \"{}\"\n",
+            self.control.button_secondary_border.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "switch_track_on = \"{}\"\n",
+            self.control.switch_track_on.to_hex_rgba()
+        ));
+        out.push_str(&format!(
+            "switch_thumb = \"{}\"\n\n",
+            self.control.switch_thumb.to_hex_rgba()
+        ));
+
+        out.push_str("[metrics]\n");
+        out.push_str(&format!(
+            "expanded_width_dip = {:.1}\n",
+            self.metrics.expanded_width_dip
+        ));
+        out.push_str(&format!(
+            "expanded_height_dip = {:.1}\n",
+            self.metrics.expanded_height_dip
+        ));
+        out.push_str(&format!(
+            "expanded_radius_dip = {:.1}\n",
+            self.metrics.expanded_radius_dip
+        ));
+        out.push_str(&format!(
+            "card_radius_dip = {:.1}\n",
+            self.metrics.card_radius_dip
+        ));
+        out.push_str(&format!(
+            "control_radius_dip = {:.1}\n",
+            self.metrics.control_radius_dip
+        ));
+        out.push_str(&format!(
+            "title_font_size = {:.1}\n",
+            self.metrics.title_font_size
+        ));
+        out.push_str(&format!(
+            "body_font_size = {:.1}\n",
+            self.metrics.body_font_size
+        ));
+        out.push_str(&format!(
+            "caption_font_size = {:.1}\n",
+            self.metrics.caption_font_size
+        ));
+        out.push_str(&format!(
+            "spring_damping_ratio = {:.2}\n",
+            self.metrics.morph_spring.damping_ratio
+        ));
+        out.push_str(&format!(
+            "spring_period_ms = {}\n",
+            self.metrics.morph_spring.period_ms
+        ));
+        out.push_str(&format!(
+            "dock_sliver_thickness_dip = {:.1}\n",
+            self.metrics.dock_sliver_thickness_dip
+        ));
+        out.push_str(&format!(
+            "dock_sliver_length_dip = {:.1}\n",
+            self.metrics.dock_sliver_length_dip
+        ));
+        out.push_str(&format!(
+            "dock_hit_thickness_dip = {:.1}\n",
+            self.metrics.dock_hit_thickness_dip
+        ));
+        out.push_str(&format!(
+            "dock_hover_thickness_dip = {:.1}\n",
+            self.metrics.dock_hover_thickness_dip
+        ));
+        out.push_str(&format!(
+            "dock_hover_length_dip = {:.1}\n",
+            self.metrics.dock_hover_length_dip
+        ));
+        out.push_str(&format!(
+            "dock_alert_length_dip = {:.1}\n",
+            self.metrics.dock_alert_length_dip
+        ));
+        out.push_str(&format!(
+            "dock_alert_thickness_dip = {:.1}\n",
+            self.metrics.dock_alert_thickness_dip
+        ));
+        out.push_str(&format!(
+            "dock_alert_radius_dip = {:.1}\n",
+            self.metrics.dock_alert_radius_dip
+        ));
+        out.push_str(&format!(
+            "dock_alert_timeout_ms = {}\n",
+            self.metrics.dock_alert_timeout_ms
+        ));
+        out
     }
 }
 
@@ -1306,23 +1633,281 @@ broken line without equals
 
     #[test]
     fn toml_round_trip_preserves_theme_data() {
-        let original = Theme::dark();
-        let serialized = original.to_toml_string();
-        let report = Theme::from_toml_str(&serialized);
+        for original in [Theme::dark(), Theme::light()] {
+            let serialized = original.to_toml_string();
+            let report = Theme::from_toml_str(&serialized);
+            assert!(
+                report.warnings.is_empty(),
+                "warnings: {:?}",
+                report.warnings
+            );
+            assert_eq!(report.theme.name, original.name);
+            assert_eq!(report.theme.mode, original.mode);
+            assert_eq!(
+                report.theme.accent.primary.to_rgba8(),
+                original.accent.primary.to_rgba8()
+            );
+            assert_eq!(
+                report.theme.shell.acrylic_tint.to_rgba8(),
+                original.shell.acrylic_tint.to_rgba8()
+            );
+            assert_eq!(
+                report.theme.shell.sliver_tint.to_rgba8(),
+                original.shell.sliver_tint.to_rgba8()
+            );
+            assert_eq!(
+                report.theme.shell.sliver_border.to_rgba8(),
+                original.shell.sliver_border.to_rgba8()
+            );
+            // Mist Porcelain additions must survive export -> import.
+            assert_eq!(
+                report.theme.shell.panel_sheen_top.to_rgba8(),
+                original.shell.panel_sheen_top.to_rgba8()
+            );
+            assert_eq!(
+                report.theme.shell.panel_sheen_bottom.to_rgba8(),
+                original.shell.panel_sheen_bottom.to_rgba8()
+            );
+            assert_eq!(
+                report.theme.surface.card_highlight.to_rgba8(),
+                original.surface.card_highlight.to_rgba8()
+            );
+            assert_eq!(
+                report.theme.control.tab_active_border.to_rgba8(),
+                original.control.tab_active_border.to_rgba8()
+            );
+            assert_eq!(
+                report.theme.metrics.expanded_radius_dip,
+                original.metrics.expanded_radius_dip
+            );
+            assert_eq!(
+                report.theme.metrics.card_radius_dip,
+                original.metrics.card_radius_dip
+            );
+            assert_eq!(
+                report.theme.metrics.control_radius_dip,
+                original.metrics.control_radius_dip
+            );
+            assert_eq!(
+                report.theme.metrics.caption_font_size,
+                original.metrics.caption_font_size
+            );
+            assert_eq!(
+                report.theme.metrics.morph_spring,
+                original.metrics.morph_spring
+            );
+            assert_eq!(
+                report.theme.metrics.dock_sliver_thickness_dip,
+                original.metrics.dock_sliver_thickness_dip
+            );
+            assert_eq!(
+                report.theme.metrics.dock_sliver_length_dip,
+                original.metrics.dock_sliver_length_dip
+            );
+            assert_eq!(
+                report.theme.metrics.dock_hit_thickness_dip,
+                original.metrics.dock_hit_thickness_dip
+            );
+            assert_eq!(
+                report.theme.metrics.dock_hover_thickness_dip,
+                original.metrics.dock_hover_thickness_dip
+            );
+            assert_eq!(
+                report.theme.metrics.dock_hover_length_dip,
+                original.metrics.dock_hover_length_dip
+            );
+            assert_eq!(
+                report.theme.metrics.dock_alert_length_dip,
+                original.metrics.dock_alert_length_dip
+            );
+            assert_eq!(
+                report.theme.metrics.dock_alert_thickness_dip,
+                original.metrics.dock_alert_thickness_dip
+            );
+            assert_eq!(
+                report.theme.metrics.dock_alert_radius_dip,
+                original.metrics.dock_alert_radius_dip
+            );
+            assert_eq!(
+                report.theme.metrics.dock_alert_timeout_ms,
+                original.metrics.dock_alert_timeout_ms
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_v1_0_0_toml_still_loads_and_inherits_new_mist_tokens() {
+        // Representative 1.0.0 theme file: only the old exported keys, no
+        // panel_sheen / card_highlight / tab_active_border / radius extras.
+        let legacy = r##"
+[meta]
+name = "旧版翡翠主题"
+base = "dark"
+
+[shell]
+acrylic_tint = "#10141C"
+acrylic_opacity = 0.84
+
+[accent]
+primary = "#38BDF8"
+soft_bg = "rgba(56, 189, 248, 0.20)"
+
+[control]
+tab_active_bg = "#38BDF844"
+switch_track_on = "#38BDF8"
+switch_thumb = "#FFFFFF"
+
+[metrics]
+expanded_width_dip = 384.0
+expanded_height_dip = 304.0
+expanded_radius_dip = 22.0
+body_font_size = 12.5
+"##;
+        let report = Theme::from_toml_str(legacy);
+        assert!(
+            report.warnings.is_empty(),
+            "legacy file must stay warning-free: {:?}",
+            report.warnings
+        );
+        assert_eq!(report.theme.name, "旧版翡翠主题");
+        assert_eq!(report.theme.mode, ThemeMode::Dark);
+        assert_eq!(
+            report.theme.accent.primary.to_rgba8(),
+            Rgba8::new(56, 189, 248, 255)
+        );
+        assert!((report.theme.metrics.expanded_radius_dip - 22.0).abs() < 0.001);
+        // New Mist Porcelain tokens inherit from the dark preset.
+        let base = Theme::dark();
+        assert_eq!(
+            report.theme.shell.panel_sheen_top,
+            base.shell.panel_sheen_top
+        );
+        assert_eq!(
+            report.theme.shell.panel_sheen_bottom,
+            base.shell.panel_sheen_bottom
+        );
+        assert_eq!(report.theme.shell.sliver_tint, base.shell.sliver_tint);
+        assert_eq!(report.theme.shell.sliver_border, base.shell.sliver_border);
+        assert_eq!(
+            report.theme.surface.card_highlight,
+            base.surface.card_highlight
+        );
+        assert_eq!(
+            report.theme.control.tab_active_border,
+            base.control.tab_active_border
+        );
+        assert_eq!(
+            report.theme.metrics.card_radius_dip,
+            base.metrics.card_radius_dip
+        );
+        assert_eq!(
+            report.theme.metrics.morph_spring.damping_ratio,
+            base.metrics.morph_spring.damping_ratio
+        );
+    }
+
+    #[test]
+    fn mist_porcelain_new_tokens_can_be_overridden_from_toml() {
+        let src = r##"
+[meta]
+base = "light"
+
+[shell]
+sliver_tint = "#FFFFFF20"
+sliver_border = "#00000030"
+panel_sheen_top = "#FFFFFF20"
+panel_sheen_bottom = "#0F172A14"
+
+[surface]
+card_highlight = "#FFFFFFEE"
+
+[control]
+tab_active_border = "#0F172A1F"
+
+[metrics]
+card_radius_dip = 12.0
+control_radius_dip = 6.0
+title_font_size = 15.0
+caption_font_size = 11.0
+spring_damping_ratio = 0.80
+spring_period_ms = 72
+"##;
+        let report = Theme::from_toml_str(src);
         assert!(
             report.warnings.is_empty(),
             "warnings: {:?}",
             report.warnings
         );
-        assert_eq!(report.theme.name, original.name);
-        assert_eq!(report.theme.mode, original.mode);
         assert_eq!(
-            report.theme.accent.primary.to_rgba8(),
-            original.accent.primary.to_rgba8()
+            report.theme.shell.sliver_tint.to_rgba8(),
+            Rgba8::new(255, 255, 255, 0x20)
         );
         assert_eq!(
-            report.theme.shell.acrylic_tint.to_rgba8(),
-            original.shell.acrylic_tint.to_rgba8()
+            report.theme.shell.sliver_border.to_rgba8(),
+            Rgba8::new(0, 0, 0, 0x30)
         );
+        assert_eq!(
+            report.theme.shell.panel_sheen_top.to_rgba8(),
+            Rgba8::new(255, 255, 255, 0x20)
+        );
+        assert_eq!(
+            report.theme.shell.panel_sheen_bottom.to_rgba8(),
+            Rgba8::new(15, 23, 42, 0x14)
+        );
+        assert_eq!(
+            report.theme.surface.card_highlight.to_rgba8(),
+            Rgba8::new(255, 255, 255, 0xEE)
+        );
+        assert_eq!(
+            report.theme.control.tab_active_border.to_rgba8(),
+            Rgba8::new(15, 23, 42, 0x1F)
+        );
+        assert!((report.theme.metrics.card_radius_dip - 12.0).abs() < 0.001);
+        assert!((report.theme.metrics.control_radius_dip - 6.0).abs() < 0.001);
+        assert!((report.theme.metrics.title_font_size - 15.0).abs() < 0.001);
+        assert!((report.theme.metrics.caption_font_size - 11.0).abs() < 0.001);
+        assert!((report.theme.metrics.morph_spring.damping_ratio - 0.80).abs() < 0.001);
+        assert_eq!(report.theme.metrics.morph_spring.period_ms, 72);
+    }
+
+    #[test]
+    fn mist_porcelain_builtin_tokens_follow_approved_ladder() {
+        let dark = Theme::dark();
+        let light = Theme::light();
+        // Light uses a pearl-white sliver/capsule so dark light-theme text stays legible.
+        assert!(light.shell.sliver_tint.r > 0.85);
+        assert!(light.shell.pill_tint.r > 0.85);
+        assert_eq!(dark.metrics.dock_sliver_length_dip, 76.0);
+        assert_eq!(light.metrics.dock_sliver_length_dip, 76.0);
+        // 16 / 10 / 8 radius ladder and critically damped spring
+        assert_eq!(dark.metrics.expanded_radius_dip, 16.0);
+        assert_eq!(dark.metrics.card_radius_dip, 10.0);
+        assert_eq!(dark.metrics.control_radius_dip, 8.0);
+        assert_eq!(light.metrics.expanded_radius_dip, 16.0);
+        assert_eq!(dark.metrics.morph_spring.damping_ratio, 0.90);
+
+        // Restrained Windows 11 cobalt accent (not legacy sky blue)
+        assert_eq!(
+            dark.accent.primary.to_rgba8(),
+            Rgba8::new(76, 194, 255, 255)
+        );
+        assert_eq!(
+            light.accent.primary.to_rgba8(),
+            Rgba8::new(0, 103, 192, 255)
+        );
+        // Selection tint stays subtle (~12% dark / ~8% light)
+        assert!(dark.surface.card_selected_bg.a <= 0.15);
+        assert!(light.surface.card_selected_bg.a <= 0.10);
+        // Active tab is a neutral lifted pill, not a saturated accent block
+        assert_eq!(
+            dark.control.tab_active_bg.to_rgba8(),
+            Rgba8::new(255, 255, 255, 28)
+        );
+        assert!((light.control.tab_active_bg.a - 0.92).abs() < 0.01);
+        // Mica sheen + top inner highlight tokens are present in both presets
+        assert!(dark.shell.panel_sheen_top.a > 0.0);
+        assert!(light.shell.panel_sheen_top.a > 0.0);
+        assert!(dark.surface.card_highlight.a > 0.0);
+        assert!(light.surface.card_highlight.a > 0.0);
     }
 }
